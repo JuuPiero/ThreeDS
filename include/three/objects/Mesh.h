@@ -1,0 +1,210 @@
+// ThreeDS - drawable objects: Mesh, InstancedMesh, SkinnedMesh, Skeleton, Bone, Points, Line,
+// LineSegments, LineLoop, Sprite. API ported from three.js (src/objects/*.js), Copyright
+// 2010-2026 three.js authors, MIT License.
+#pragma once
+#include <vector>
+#include "../core/BufferGeometry.h"
+#include "../core/Object3D.h"
+#include "../materials/Material.h"
+#include "../math/Geometry3.h"
+
+namespace three {
+
+// Base of the objects that have a geometry and material(s).
+class Drawable : public Object3D {
+public:
+    Ptr<BufferGeometry> geometry;
+    Ptr<Material> material;                 // single material
+    std::vector<Ptr<Material>> materials;   // multi-material (geometry groups pick by index)
+
+    template <class T>
+    T* materialAs() const { return static_cast<T*>(material.get()); }
+    Material* materialAt(int index) const {
+        if (!materials.empty()) return index >= 0 && index < (int)materials.size() ? materials[index].get() : nullptr;
+        return material.get();
+    }
+    bool hasMaterial() const { return material || !materials.empty(); }
+
+    // Renderer-private caches (CPU expanded vertices, instancing batches...).
+    std::shared_ptr<void> renderData_;
+
+protected:
+    void copyDrawable(const Drawable& s, bool recursive) {
+        copyFrom(s, recursive);
+        geometry = s.geometry;
+        material = s.material;
+        materials = s.materials;
+    }
+};
+
+class Mesh : public Drawable {
+public:
+    Mesh() : Mesh(std::make_shared<BufferGeometry>(), std::make_shared<MeshBasicMaterial>()) {}
+    Mesh(const Ptr<BufferGeometry>& g, const Ptr<Material>& m) {
+        type = ObjectType::Mesh;
+        geometry = g;
+        material = m;
+    }
+    Mesh(const Ptr<BufferGeometry>& g, const std::vector<Ptr<Material>>& ms) {
+        type = ObjectType::Mesh;
+        geometry = g;
+        materials = ms;
+        if (!ms.empty()) material = ms[0];
+    }
+    static Ptr<Mesh> create(const Ptr<BufferGeometry>& g, const Ptr<Material>& m) { return std::make_shared<Mesh>(g, m); }
+
+    // Object-space position of a vertex (skinned meshes apply the bone transforms).
+    virtual Vector3& getVertexPosition(int index, Vector3& target) const;
+    void raycast(const Raycaster& raycaster, std::vector<Intersection>& intersects) override;
+    Ptr<Object3D> clone(bool recursive = true) const override;
+
+protected:
+    void computeIntersections(const Raycaster& raycaster, std::vector<Intersection>& intersects, const class Ray& rayLocal,
+                              int instanceId);
+};
+
+// Many copies of one geometry with per-instance matrices / colors. Rendering is CPU batched:
+// small geometries are pre-transformed into one vertex buffer (recomputed only when
+// instanceMatrix / instanceColor change), larger ones are drawn once per instance with frustum
+// culling. See README "InstancedMesh".
+class InstancedMesh : public Mesh {
+public:
+    InstancedMesh(const Ptr<BufferGeometry>& g, const Ptr<Material>& m, int count);
+    static Ptr<InstancedMesh> create(const Ptr<BufferGeometry>& g, const Ptr<Material>& m, int count) {
+        return std::make_shared<InstancedMesh>(g, m, count);
+    }
+    Ptr<BufferAttribute> instanceMatrix;  // itemSize 16 (column-major matrices)
+    Ptr<BufferAttribute> instanceColor;   // itemSize 3, created by setColorAt
+    int count;
+    std::optional<Box3> boundingBox;
+    std::optional<Sphere> boundingSphere;
+
+    void getMatrixAt(int index, Matrix4& m) const { m.fromArray(instanceMatrix->floats(), index * 16); }
+    void setMatrixAt(int index, const Matrix4& m) { m.toArray(instanceMatrix->floats(), index * 16); }
+    void getColorAt(int index, Color& c) const { c.fromArray(instanceColor->floats(), index * 3); }
+    void setColorAt(int index, const Color& c);
+    void computeBoundingBox();
+    void computeBoundingSphere();
+    void raycast(const Raycaster& raycaster, std::vector<Intersection>& intersects) override;
+    Ptr<Object3D> clone(bool recursive = true) const override;
+    void dispose() {}
+};
+
+class Bone : public Object3D {
+public:
+    Bone() { type = ObjectType::Bone; }
+    static Ptr<Bone> create() { return std::make_shared<Bone>(); }
+    Ptr<Object3D> clone(bool recursive = true) const override;
+};
+
+class Skeleton {
+public:
+    std::vector<Ptr<Bone>> bones;
+    std::vector<Matrix4> boneInverses;
+    std::vector<float> boneMatrices;  // 16 floats per bone: bone.matrixWorld * boneInverse
+    uint32_t frame = 0;               // incremented by update()
+    uint32_t renderFrame_ = 0xFFFFFFFFu;  // renderer frame of the last update (renderer-managed)
+
+    Skeleton() = default;
+    explicit Skeleton(std::vector<Ptr<Bone>> bones_, std::vector<Matrix4> boneInverses_ = {});
+    static Ptr<Skeleton> create(std::vector<Ptr<Bone>> bones, std::vector<Matrix4> boneInverses = {}) {
+        return std::make_shared<Skeleton>(std::move(bones), std::move(boneInverses));
+    }
+    void init();
+    void calculateInverses();
+    void pose();
+    void update();
+    Bone* getBoneByName(const std::string& name) const;
+    Ptr<Skeleton> clone() const;
+};
+
+// Skinned mesh with CPU skinning (4 influences per vertex, matrix blending, normals skinned
+// too): updateSkinning() writes skinnedPositions / skinnedNormals in object space; the renderer
+// calls it once per frame for visible meshes.
+class SkinnedMesh : public Mesh {
+public:
+    SkinnedMesh(const Ptr<BufferGeometry>& g, const Ptr<Material>& m);
+    SkinnedMesh(const Ptr<BufferGeometry>& g, const std::vector<Ptr<Material>>& ms);
+    static Ptr<SkinnedMesh> create(const Ptr<BufferGeometry>& g, const Ptr<Material>& m) { return std::make_shared<SkinnedMesh>(g, m); }
+
+    BindMode bindMode = AttachedBindMode;
+    Matrix4 bindMatrix;
+    Matrix4 bindMatrixInverse;
+    Ptr<Skeleton> skeleton;
+    std::optional<Box3> boundingBox;     // of the skinned pose (computeBoundingBox)
+    std::optional<Sphere> boundingSphere;
+
+    std::vector<float> skinnedPositions; // xyz per vertex (object space)
+    std::vector<float> skinnedNormals;
+    uint32_t skinnedFrame = 0xFFFFFFFFu;
+    Box3 skinnedBounds;                  // bounds of the last skinned positions
+
+    void bind(const Ptr<Skeleton>& skeleton, const Matrix4* bindMatrix = nullptr);
+    void pose();
+    void normalizeSkinWeights();
+    void computeBoundingBox();
+    void computeBoundingSphere();
+    void updateMatrixWorld(bool force = false) override;
+    Vector3& applyBoneTransform(int index, Vector3& target) const;
+    Vector3& getVertexPosition(int index, Vector3& target) const override;
+    // Skins every vertex from skeleton->boneMatrices (call skeleton->update() first).
+    void updateSkinning();
+    void raycast(const Raycaster& raycaster, std::vector<Intersection>& intersects) override;
+
+private:
+    std::vector<float> boneScratch_;     // 12 floats per bone (3x4 matrices)
+};
+
+class Points : public Drawable {
+public:
+    Points(const Ptr<BufferGeometry>& g, const Ptr<Material>& m) {
+        type = ObjectType::Points;
+        geometry = g;
+        material = m;
+    }
+    static Ptr<Points> create(const Ptr<BufferGeometry>& g, const Ptr<Material>& m) { return std::make_shared<Points>(g, m); }
+    void raycast(const Raycaster& raycaster, std::vector<Intersection>& intersects) override;
+    Ptr<Object3D> clone(bool recursive = true) const override;
+};
+
+class Line : public Drawable {
+public:
+    Line(const Ptr<BufferGeometry>& g, const Ptr<Material>& m) {
+        type = ObjectType::Line;
+        geometry = g;
+        material = m;
+    }
+    static Ptr<Line> create(const Ptr<BufferGeometry>& g, const Ptr<Material>& m) { return std::make_shared<Line>(g, m); }
+    void raycast(const Raycaster& raycaster, std::vector<Intersection>& intersects) override;
+    Ptr<Object3D> clone(bool recursive = true) const override;
+    // Segment endpoints (vertex indices) for the draw mode: strip, pairs or loop.
+    int segmentCount() const;
+    void segment(int i, int& a, int& b) const;
+};
+
+class LineSegments : public Line {
+public:
+    LineSegments(const Ptr<BufferGeometry>& g, const Ptr<Material>& m) : Line(g, m) { type = ObjectType::LineSegments; }
+    static Ptr<LineSegments> create(const Ptr<BufferGeometry>& g, const Ptr<Material>& m) { return std::make_shared<LineSegments>(g, m); }
+    Ptr<Object3D> clone(bool recursive = true) const override;
+};
+
+class LineLoop : public Line {
+public:
+    LineLoop(const Ptr<BufferGeometry>& g, const Ptr<Material>& m) : Line(g, m) { type = ObjectType::LineLoop; }
+    static Ptr<LineLoop> create(const Ptr<BufferGeometry>& g, const Ptr<Material>& m) { return std::make_shared<LineLoop>(g, m); }
+    Ptr<Object3D> clone(bool recursive = true) const override;
+};
+
+// A camera-facing quad (three.js Sprite). Its size is the object's scale (x, y).
+class Sprite : public Drawable {
+public:
+    explicit Sprite(const Ptr<Material>& m = nullptr);
+    static Ptr<Sprite> create(const Ptr<Material>& m = nullptr) { return std::make_shared<Sprite>(m); }
+    Vector2 center{0.5f, 0.5f};
+    void raycast(const Raycaster& raycaster, std::vector<Intersection>& intersects) override;
+    Ptr<Object3D> clone(bool recursive = true) const override;
+    static Ptr<BufferGeometry> sharedGeometry();
+};
+
+}  // namespace three
