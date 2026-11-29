@@ -202,3 +202,31 @@ TEST(buffer_attribute_access) {
     g.setIndex(small);
     CHECK(g.index->type == AttributeType::Uint16);
 }
+
+// Index attributes keep their element size (1 / 2) in glAux_: destroying / disposing one must delete
+// only its GL buffer, never "buffer 1 / 2" (that deleted another mesh's buffer: a floor vanished).
+static std::vector<unsigned> g_deleted;
+static void recordDelete(unsigned name, unsigned aux) {
+    if (name) g_deleted.push_back(name);
+    if (aux) g_deleted.push_back(aux);
+}
+TEST(index_attribute_delete_hook) {
+    auto prev = detail::onBufferDelete;
+    detail::onBufferDelete = recordDelete;
+    g_deleted.clear();
+    {
+        auto g = PlaneGeometry::create(1, 1);
+        g->index->glBuffer_ = 7;
+        g->index->glAux_ = 2;
+    }
+    CHECK_EQ((int)g_deleted.size(), 1);
+    CHECK(!g_deleted.empty() && g_deleted[0] == 7);
+    g_deleted.clear();
+    auto g2 = PlaneGeometry::create(1, 1);
+    g2->index->glBuffer_ = 9;
+    g2->index->glAux_ = 1;
+    g2->dispose();
+    CHECK_EQ((int)g_deleted.size(), 1);
+    CHECK(!g_deleted.empty() && g_deleted[0] == 9);
+    detail::onBufferDelete = prev;
+}

@@ -330,6 +330,13 @@ color management (`outputColorSpace` chỉ để tương thích).
 VignetteShader), `BloomPass` (lọc vùng sáng ở 1/4 kích thước, blur tách 3 điểm, cộng lại), `Pass` /
 `FullScreenQuad` để tự viết pass bằng `ShaderMaterial` + combiner.
 
+**ColorGradingPass** (`examples/color_grading`, mở rộng của ThreeDS): một **đường cong theo từng kênh tính chính xác từng
+pixel** (bảng 256 giá trị) — điều combiner không làm được. Ảnh được đọc như normal map của fragment lighting
+(N = rgb × 2 − 1, quaternion pháp tuyến đơn vị từ shader `post_lut`), ba đèn hướng theo ba trục mắt mỗi đèn một kênh
+specular, bảng LUT của material theo L.N chứa đường cong: màu secondary = (curve(r), curve(g), curve(b)). Sau đó color
+filter, saturation, vignette (công thức URP) trên combiner. Dùng cho mã hóa linear → sRGB, exposure, contrast, tone mapping
+(PiaEngine dùng nó làm pass đầu ra). API thấp: `ShaderMaterial::colorCurve` (256 giá trị) + `colorCurveUnit`.
+
 ## InstancedMesh: gộp lệnh vẽ
 
 PICA200 không có instancing phần cứng, và mỗi lệnh vẽ tốn CPU: trong Citra khoảng **85 µs** cho một
@@ -440,6 +447,7 @@ Mỗi thư mục trong `examples/` build ra một `.3dsx`; ảnh chụp từ Cit
 | `shader_chunks` | ShaderMaterial từ chunk (sóng, alpha test, fog, `cameraPosition`, uniform texture), GLSL có fragment lighting (`lights = true`), RawShaderMaterial GLSL 3.00, `defines` biên dịch lúc chạy; log `baked=3 compiled=1` và thông báo lỗi của chunk không hỗ trợ. | `screenshots/shader_chunks.png` |
 | `lines_points` | Hộp `EdgesGeometry` nét đứt, xoắn ốc nét đứt màu theo đỉnh, LineLoop dày, điểm phát sáng có `sizeAttenuation`; màn dưới (trực giao) điểm kích thước pixel, hình vuông và sóng nét đứt. | `screenshots/lines_points.png` |
 | `morph_lod` | Cầu 2 morph target ("spikes", "squash") chạy bằng AnimationMixer, hàng LOD đổi mức theo khoảng cách camera; màn dưới: 3 con cáo `SkeletonUtils::clone` mỗi con một clip. | `screenshots/morph_lod.png` |
+| `color_grading` | ColorGradingPass: đường cong đồng nhất / đảo / posterize / mã hóa sRGB + saturation 0.4 + vignette (đổi mỗi 2 s); màn dưới: ảnh gốc. | `screenshots/color_grading.png`, `screenshots/color_grading_inverted.png` |
 | `postprocessing` | EffectComposer: RenderPass → BloomPass → VignettePass → OutputPass (ACES); màn dưới: trái không / phải có tone mapping trực tiếp. | `screenshots/postprocessing.png` |
 | `instancing_bench` | Đo hiệu năng: 200 / 1000 khối lập phương vẽ bằng Mesh riêng lẻ hoặc InstancedMesh (Static / Palette / Auto), đứng yên hoặc xoay mỗi frame; tự chạy qua mọi trường hợp và ghi dòng `BENCH ...` (thời gian CPU của `render()`). `-DBENCH_SHOT=<n>` giữ một trường hợp (so sánh ảnh), `-DBENCH_SPHERE` dùng hình cầu. | `screenshots/instancing_bench.png` |
 

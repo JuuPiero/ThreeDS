@@ -208,3 +208,12 @@ third_party/                    stb_image.h, font8x8_basic.h
   examples/instancing_bench) when touching shaders or lighting.
 - `deleteGLBuffer` (Renderer.cpp) deletes and clears the renderer's buffer binding cache: Opengl3DS reuses
   buffer names, so a stale cached binding could skip binding a new buffer with the same name.
+
+## ColorGradingPass (added for PiaEngine's 3DS output pass)
+- `ShaderMaterial::colorCurve` (256 floats) makes drawShaderMesh call `setColorCurveLighting`: lights 0..2 = directional
+  along eye x / y / z with specular = one channel each (diffuse / ambient 0), material LUT over L.N = the curve, the image
+  on `colorCurveUnit` as the bump map without z reconstruction (N = rgb * 2 - 1), shader `post_lut.v.pica` outputs an
+  identity normal quaternion. It resets `uploadedCount` / `litKeyValid` / `bumpState` so the next lit draw re-uploads the
+  scene's lights and material. Exact per-pixel 1D LUT (verified in Citra with an inverted / posterized / sRGB curve).
+- Index attributes keep the element size (1 / 2) in `glAux_`: never pass it to `onBufferDelete` as a buffer name (it
+  deleted GL buffer 1 / 2 = another mesh's buffer).

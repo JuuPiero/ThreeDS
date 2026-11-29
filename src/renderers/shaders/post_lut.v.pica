@@ -1,0 +1,44 @@
+; ThreeDS post_lut: vertex shader of ColorGradingPass (EffectComposer). Same quad / texture
+; coordinates as post.v.pica, plus the outputs fragment lighting needs: an identity normal
+; quaternion (the bump-mapped normal read from the image stays in eye space, N = rgb * 2 - 1)
+; and a view vector. The lighting unit then evaluates lookup tables over L.N with one light per
+; color axis: per-channel curves of the image (ShaderMaterial::colorCurve).
+
+.fvec projectionMatrix[4], modelViewMatrix[4], uvTransform[3]
+
+.constf myconst(0.0, 1.0, 0.0, 0.0)
+.alias  ones  myconst.yyyy
+.alias  quat  myconst.xxxy
+.alias  viewv myconst.xxyx
+
+.out outpos position
+.out outclr color
+.out outtc0 texcoord0
+.out outtc1 texcoord1
+.out outtc2 texcoord2
+.out outnq  normalquat
+.out outvw  view
+
+.in position v0
+.in uv v1
+
+.proc main
+	dp4 r0.x, modelViewMatrix[0], position
+	dp4 r0.y, modelViewMatrix[1], position
+	dp4 r0.z, modelViewMatrix[2], position
+	dp4 r0.w, modelViewMatrix[3], position
+	dp4 outpos.x, projectionMatrix[0], r0
+	dp4 outpos.y, projectionMatrix[1], r0
+	dp4 outpos.z, projectionMatrix[2], r0
+	dp4 outpos.w, projectionMatrix[3], r0
+	mov outclr, ones
+	mul r1, uvTransform[0].zwzw, uv.xyxy
+	add outtc0, uvTransform[0].xyxy, r1
+	mul r1, uvTransform[1].zwzw, uv.xyxy
+	add outtc1, uvTransform[1].xyxy, r1
+	mul r1, uvTransform[2].zwzw, uv.xyxy
+	add outtc2, uvTransform[2].xyxy, r1
+	mov outnq, quat
+	mov outvw, viewv
+	end
+.end

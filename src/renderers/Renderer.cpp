@@ -2931,6 +2931,51 @@ struct Renderer::Impl {
         return loc;
     }
 
+    // ShaderMaterial::colorCurve: three directional lights along the eye axes with specular =
+    // one color channel each, no diffuse / ambient, the bump-mapped normal read from the image
+    // (N = rgb * 2 - 1, not renormalized) and the material table over L.N = 2 c - 1 holding the
+    // curve: the secondary color is (curve(r), curve(g), curve(b)). The scene's light slots are
+    // re-uploaded by the next lit draw (uploadedCount), the lit material by litKeyValid.
+    void setColorCurveLighting(const ShaderMaterial& m) {
+        glMatrixMode(GL_MODELVIEW);
+        glLoadIdentity();
+        static const float zero[4] = {0, 0, 0, 1};
+        static const float axes[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
+        for (int i = 0; i < 8; i++) {
+            GLenum L = GL_LIGHT0 + i;
+            if (i >= 3) {
+                glDisable(L);
+                continue;
+            }
+            float spec[4] = {i == 0 ? 1.0f : 0.0f, i == 1 ? 1.0f : 0.0f, i == 2 ? 1.0f : 0.0f, 1};
+            glLightfv(L, GL_AMBIENT, zero);
+            glLightfv(L, GL_DIFFUSE, zero);
+            glLightfv(L, GL_SPECULAR, spec);
+            glLightfv(L, GL_POSITION, axes[i]);
+            glLightLut3DS(L, GL_SPOT_LUT_3DS, nullptr, 0, 0);
+            glLightf(L, GL_SPOT_CUTOFF, 180);
+            glLightLut3DS(L, GL_DISTANCE_ATTENUATION_LUT_3DS, nullptr, 0, 0);
+            glLightf(L, GL_CONSTANT_ATTENUATION, 1);
+            glLightf(L, GL_LINEAR_ATTENUATION, 0);
+            glLightf(L, GL_QUADRATIC_ATTENUATION, 0);
+            glEnable(L);
+        }
+        uploadedCount = -1;
+        glLightModelfv(GL_LIGHT_MODEL_AMBIENT, zero);
+        static const float white[4] = {1, 1, 1, 1};
+        glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, zero);
+        glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, zero);
+        glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, white);
+        glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, zero);
+        // table sample i is the input -1 + 2 i / 255, i.e. the channel value i / 255
+        glMaterialLut3DS(GL_LUT_INPUT_LN_3DS, m.colorCurve.data());
+        litKeyValid = false;
+        setShadowLight(nullptr);
+        bumpState = -2;
+        glLightingBumpMap3DS(GL_NORMAL_MAP, m.colorCurveUnit, GL_FALSE);
+        bumpState = -3;  // not a value setBumpUnit uses: the next call re-applies its state
+    }
+
     void drawShaderMesh(Mesh& mesh, ShaderMaterial& m, int start, int count, const Camera& cam) {
         ShaderProgram* sp = shaderProgram(m);
         if (!sp) return;
@@ -2945,10 +2990,13 @@ struct Renderer::Impl {
         setCull(m.side == DoubleSide ? 0 : (m.side == FrontSide ? 1 : 2));
         setFrontFaceCW(mesh.matrixWorld.determinant() < 0);
         setFog(fogActive && m.fog);
-        setLighting(m.lights);
+        bool curve = m.colorCurve.size() == 256;
+        setLighting(m.lights || curve);
         setCubeEnabled(false);
         setBumpUnit(-1);
-        if (m.lights) {
+        if (curve) {
+            setColorCurveLighting(m);
+        } else if (m.lights) {
             // fragment lighting of a ShaderMaterial: white material (the shader applies its own
             // colors to gl3ds_FragmentPrimaryColor), Blinn-Phong highlight of uniform "shininess"
             if (perObjectLights) selectLights(mesh);
