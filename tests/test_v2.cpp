@@ -159,3 +159,102 @@ TEST(bump_to_normal_map) {
     Image s = RenderUtils::scaleNormalMap(n, 2, 2);
     CHECK(s.data[(4 * 16 + 8) * 3 + 1] < p[1]);
 }
+
+#include <three/cameras/Camera.h>
+#include <three/lights/Light.h>
+
+// Directional light shadow: orthographic camera at the light looking at its target; coordinates
+// of points along the light direction keep their order in depth (occluder < receiver).
+TEST(shadow_matrix_directional) {
+    auto sun = DirectionalLight::create();
+    sun->position.set(0, 10, 0);
+    sun->updateMatrixWorld();
+    auto& oc = static_cast<OrthographicCamera&>(*sun->shadow->camera);
+    oc.near = 1;
+    oc.far = 21;
+    oc.updateProjectionMatrix();
+    sun->shadow->updateMatrices(*sun);
+    // straight below the light, 10 units away: center of the map, depth (10 - 1) / 20
+    Vector3 c = RenderUtils::shadowCoord(oc, Vector3(0, 0, 0), 0);
+    CHECK_NEAR(c.x, 0.5f, 1e-4);
+    CHECK_NEAR(c.y, 0.5f, 1e-4);
+    CHECK_NEAR(c.z, 9.0f / 20.0f, 1e-4);
+    // an occluder above it: same s, t, smaller depth
+    Vector3 o = RenderUtils::shadowCoord(oc, Vector3(0, 4, 0), 0);
+    CHECK_NEAR(o.x, c.x, 1e-4);
+    CHECK(o.z < c.z);
+    // the ortho box spans -5..5: x = 5 maps to s = 1 (or 0, depending on the camera's up)
+    Vector3 e = RenderUtils::shadowCoord(oc, Vector3(5, 0, 0), 0);
+    CHECK(std::fabs(e.x - 0.5f) > 0.49f || std::fabs(e.y - 0.5f) > 0.49f);
+    // bias is added to the reference depth
+    Vector3 b = RenderUtils::shadowCoord(oc, Vector3(0, 0, 0), -0.01f);
+    CHECK_NEAR(b.z, c.z - 0.01f, 1e-5);
+    // the matrix applied to eye coordinates of a viewing camera gives the same coordinates
+    auto cam = PerspectiveCamera::create(60, 1, 0.1f, 100);
+    cam->position.set(3, 2, 7);
+    cam->lookAt(0, 0, 0);
+    cam->updateMatrixWorld();
+    Matrix4 M = RenderUtils::shadowMatrix(oc, cam->matrixWorld, 0);
+    Vector4 p(1.5f, 0.2f, -0.7f, 1);
+    Vector4 eye = p;
+    eye.applyMatrix4(cam->matrixWorldInverse);
+    eye.applyMatrix4(M);
+    Vector3 w = RenderUtils::shadowCoord(oc, Vector3(1.5f, 0.2f, -0.7f), 0);
+    CHECK_NEAR(eye.x, w.x, 1e-4);
+    CHECK_NEAR(eye.y, w.y, 1e-4);
+    CHECK_NEAR(eye.z, w.z, 1e-4);
+}
+
+// Spot light shadow: perspective camera, r = linear depth w / far (what the shadow pass stores
+// for perspective projections), s / t divided by r per pixel.
+TEST(shadow_matrix_spot) {
+    auto spot = SpotLight::create(Color(0xffffff), 1, 30, 0.5f);
+    spot->position.set(0, 10, 0);
+    spot->updateMatrixWorld();
+    spot->shadow->updateMatrices(*spot);
+    auto& pc = static_cast<PerspectiveCamera&>(*spot->shadow->camera);
+    CHECK_NEAR(pc.fov, MathUtils::RAD2DEG * 1.0f, 1e-3);   // 2 * angle
+    CHECK_NEAR(pc.far, 30, 1e-6);                           // light.distance
+    Vector3 c = RenderUtils::shadowCoord(pc, Vector3(0, 0, 0), 0);
+    CHECK_NEAR(c.x, 0.5f, 1e-4);
+    CHECK_NEAR(c.y, 0.5f, 1e-4);
+    CHECK_NEAR(c.z, 10.0f / 30.0f, 1e-4);
+    Vector3 o = RenderUtils::shadowCoord(pc, Vector3(0, 5, 0), 0);
+    CHECK_NEAR(o.z, 5.0f / 30.0f, 1e-4);
+    // a point on the cone's edge direction maps to the map's border (tan(angle) at distance 10)
+    float r = std::tan(0.5f) * 10.0f;
+    Vector3 e = RenderUtils::shadowCoord(pc, Vector3(r, 0, 0), 0);
+    CHECK(std::fabs(e.x - 0.5f) > 0.49f || std::fabs(e.y - 0.5f) > 0.49f);
+    CHECK_NEAR(e.z, 10.0f / 30.0f, 1e-4);   // linear depth: same plane, same w
+}
+
+TEST(planar_shadow_matrix) {
+    Vector4 plane(0, 1, 0, 0);   // y = 0
+    // directional light from (1, 2, 0): a point at (0, 2, 0) lands at (-1, 0, 0)
+    Vector4 L(1, 2, 0, 0);
+    Matrix4 S = RenderUtils::planarShadowMatrix(plane, L);
+    Vector4 p(0, 2, 0, 1);
+    p.applyMatrix4(S);
+    CHECK_NEAR(p.x / p.w, -1, 1e-5);
+    CHECK_NEAR(p.y / p.w, 0, 1e-5);
+    // point light at (0, 4, 0): a point at (1, 2, 0) lands at (2, 0, 0)
+    S = RenderUtils::planarShadowMatrix(plane, Vector4(0, 4, 0, 1));
+    Vector4 q(1, 2, 0, 1);
+    q.applyMatrix4(S);
+    CHECK_NEAR(q.x / q.w, 2, 1e-5);
+    CHECK_NEAR(q.y / q.w, 0, 1e-5);
+}
+
+TEST(light_shadow_clone) {
+    auto sun = DirectionalLight::create();
+    sun->castShadow = true;
+    sun->shadow->bias = -0.01f;
+    sun->shadow->mapSize.set(256, 256);
+    auto c = std::static_pointer_cast<DirectionalLight>(sun->clone());
+    CHECK(c->shadow != nullptr);
+    CHECK(c->shadow != sun->shadow);
+    CHECK(c->shadow->camera != sun->shadow->camera);
+    CHECK_NEAR(c->shadow->bias, -0.01f, 1e-7);
+    CHECK_EQ((int)c->shadow->mapSize.x, 256);
+    CHECK(PointLight::create()->shadow == nullptr);
+}

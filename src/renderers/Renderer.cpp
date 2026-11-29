@@ -245,6 +245,7 @@ struct LightSlot {
     Vector3 world;        // world position (light selection)
     float strength;       // intensity * scale (selection)
     bool always;          // directional / hemisphere: always chosen
+    Light* light;         // source light (null for hemisphere slots)
 };
 
 struct LightTables {
@@ -1091,6 +1092,7 @@ struct Renderer::Impl {
                     sl.color[1] = sat(l->color.g * s);
                     sl.color[2] = sat(l->color.b * s);
                     sl.always = true;
+                    sl.light = l;
                     slots.push_back(sl);
                     break;
                 }
@@ -1126,6 +1128,7 @@ struct Renderer::Impl {
                     }
                     sl.world = wp;
                     sl.strength = s;
+                    sl.light = l;
                     slots.push_back(sl);
                     break;
                 }
@@ -1238,7 +1241,10 @@ struct Renderer::Impl {
         // environment map: cube map on unit 0 (the only unit with cube maps) + reflection texgen
         const Euler* envRot = nullptr;
         Texture* env = forceUnlit ? nullptr : resolveEnv(envMapOf(m, &envRot));
-        if (env) unit = 1;
+        // shadow map of a receiving object: also unit 0 (it wins over the environment map)
+        const ShadowLight* shl = lit ? receiverShadow(m) : nullptr;
+        if (shl) env = nullptr;
+        if (env || shl) unit = 1;
         auto useUnit = [&](Texture* t) -> int {
             if (!t || unit >= 3) return -1;
             if (!t->isRenderTargetTexture() && t->image.empty() && t->nativeLevels.empty() && !t->glTexture_) return -1;
@@ -1373,7 +1379,20 @@ struct Renderer::Impl {
         }
         for (int u = 0; u < 3; u++) unitTex[u] = units[u];
         unit0Env = false;
-        if (env && bindCube(env)) {
+        unit0Shadow = false;
+        if (shl) {
+            setCubeEnabled(false);
+            setActiveUnit(0);
+            if (boundTex[0] != shl->target->tex) {
+                glBindTexture(GL_TEXTURE_2D, shl->target->tex);
+                boundTex[0] = shl->target->tex;
+            }
+            setTexGen0(2);
+            Matrix4 sm = RenderUtils::shadowMatrix(*shl->shadow->camera, camera->matrixWorld, shl->perspective ? 0.0f : shl->shadow->bias);
+            std::memcpy(unit0Matrix, sm.elements, sizeof(unit0Matrix));
+            loadTextureMatrix(0, unit0Matrix);
+            unit0Shadow = true;
+        } else if (env && bindCube(env)) {
             setCubeEnabled(true);
             setTexGen0(1);
             envMatrix(*envRot, true, *camera, unit0Matrix);
@@ -1387,6 +1406,11 @@ struct Renderer::Impl {
             overflowWarned = true;
             std::printf("ThreeDS: material '%s' needs more than 6 combiner stages: last stages dropped\n", m.name.c_str());
         }
+        if (lit) {
+            if (perObjectLights && curObject) selectLights(*curObject);
+            setShadowLight(shl ? shl->light : nullptr);
+        }
+        if (planarActive && curObject && curObject->receiveShadow && !forceUnlit) markPlanarReceiver();
         applyTev(p);
         currentUnits = unit;
     }
@@ -1394,6 +1418,7 @@ struct Renderer::Impl {
     bool overflowWarned = false;
     Texture* unitTex[3] = {nullptr, nullptr, nullptr};  // textures of the last setMaterial
     bool unit0Env = false;                              // unit 0 = environment cube map
+    bool unit0Shadow = false;                           // unit 0 = shadow map (eye-linear texgen)
     float unit0Matrix[16];                              // its texture matrix (eye -> lookup)
     int bumpState = -2;
     void setBumpUnit(int u) {
@@ -2404,6 +2429,269 @@ struct Renderer::Impl {
         countDraw((int)(e - s), 0);
     }
 
+    // ---------------------------------------------------------------- shadows
+    struct ShadowTarget {
+        GLuint tex = 0, fbo = 0;
+        int width = 0, height = 0;
+        unsigned frame = ~0u;
+        bool rendered = false;
+        ~ShadowTarget() {
+            if (fbo) glDeleteFramebuffers(1, &fbo);
+            if (tex) glDeleteTextures(1, &tex);
+        }
+    };
+    struct ShadowLight {
+        Light* light;
+        LightShadow* shadow;
+        ShadowTarget* target;
+        bool perspective;
+    };
+    std::vector<ShadowLight> shadowLights;   // shadow maps of this render call
+    std::vector<Light*> planarLights;        // PlanarShadowMap casters' lights
+    bool planarActive = false;
+    Object3D* curObject = nullptr;           // object being drawn (receiveShadow / light selection)
+    int shadowState = -2;                    // uploaded light slot with shadows (-1 none)
+    std::vector<Drawable*> casters;
+
+    void collectCasters(Object3D& o, Frustum* fr) {
+        if (!o.visible) return;
+        if (o.castShadow && (o.isMesh()) && !o.isSprite()) {
+            Drawable& d = static_cast<Drawable&>(o);
+            bool vis = d.geometry && d.geometry->position;
+            if (vis && fr && o.frustumCulled && !o.isSkinnedMesh() && !o.isInstancedMesh()) vis = fr->intersectsObject(o);
+            if (vis) casters.push_back(&d);
+        }
+        for (size_t i = 0; i < o.children.size(); i++) collectCasters(*o.children[i], fr);
+    }
+    static int pow2Clamp(float v) {
+        int p = 8;
+        while (p < (int)v && p < 1024) p <<= 1;
+        return p;
+    }
+    ShadowTarget* shadowTarget(LightShadow& sh, bool perspective) {
+        auto t = std::static_pointer_cast<ShadowTarget>(sh.renderData_);
+        int w = pow2Clamp(sh.mapSize.x), h = pow2Clamp(sh.mapSize.y);
+        if (t && t->width == w && t->height == h) return t.get();
+        t = std::make_shared<ShadowTarget>();
+        sh.renderData_ = t;
+        t->width = w;
+        t->height = h;
+        glGenTextures(1, &t->tex);
+        setActiveUnit(0);
+        glBindTexture(GL_TEXTURE_2D, t->tex);
+        boundTex[0] = t->tex;
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_R_TO_TEXTURE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SHADOW_PERSPECTIVE_3DS, perspective ? GL_TRUE : GL_FALSE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT, w, h, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
+        glGenFramebuffers(1, &t->fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, t->tex, 0);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) std::printf("ThreeDS: shadow map %dx%d incomplete\n", w, h);
+        return t.get();
+    }
+    // Shadow maps of every casting directional / spot light (once per renderer frame unless
+    // shadowMap.needsUpdate / shadow.needsUpdate). Leaves the framebuffer unbound: the caller
+    // restores its target.
+    bool renderShadowMaps(Scene& sc) {
+        shadowLights.clear();
+        bool drewAny = false;
+        for (Light* l : lights) {
+            if (!l->castShadow || !l->shadow || !l->shadow->camera) continue;
+            if (l->type != ObjectType::DirectionalLight && l->type != ObjectType::SpotLight) continue;
+            LightShadow& sh = *l->shadow;
+            bool persp = l->type == ObjectType::SpotLight;
+            ShadowTarget* t = shadowTarget(sh, persp);
+            bool update = !t->rendered || r->shadowMap.needsUpdate || sh.needsUpdate ||
+                          (r->shadowMap.autoUpdate && sh.autoUpdate && t->frame != frameId);
+            sh.updateMatrices(*l);
+            Camera& lc = *sh.camera;
+            Matrix4 vp;
+            vp.multiplyMatrices(lc.projectionMatrix, lc.matrixWorldInverse);
+            Matrix4 B(0.5f, 0, 0, 0.5f, 0, 0.5f, 0, 0.5f, 0, 0, 0.5f, 0.5f, 0, 0, 0, 1);
+            sh.matrix.multiplyMatrices(B, vp);
+            setActiveUnit(0);
+            glBindTexture(GL_TEXTURE_2D, t->tex);
+            boundTex[0] = t->tex;
+            glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_SHADOW_BIAS_3DS, persp ? -sh.bias : 0.0f);
+            if (update) {
+                Frustum fr;
+                fr.setFromProjectionMatrix(vp);
+                casters.clear();
+                collectCasters(sc, &fr);
+                glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+                glViewport(0, 0, t->width, t->height);
+                if (r->scissorTest_) glDisable(GL_SCISSOR_TEST);
+                setDepthMask(true);
+                setColorMask(true);
+                glClear(GL_DEPTH_BUFFER_BIT);
+                if (r->scissorTest_) glEnable(GL_SCISSOR_TEST);
+                glMatrixMode(GL_PROJECTION);
+                glLoadMatrixf(lc.projectionMatrix.elements);
+                glMatrixMode(GL_MODELVIEW);
+                static MeshBasicMaterial depthMat;
+                for (Drawable* d : casters) drawShadowCaster(*d, lc, depthMat);
+                t->frame = frameId;
+                t->rendered = true;
+                sh.needsUpdate = false;
+                drewAny = true;
+            }
+            shadowLights.push_back(ShadowLight{l, &sh, t, persp});
+        }
+        r->shadowMap.needsUpdate = false;
+        return drewAny;
+    }
+    void drawShadowCaster(Drawable& d, const Camera& lc, MeshBasicMaterial& depthMat) {
+        Mesh& mesh = static_cast<Mesh&>(d);
+        const Material* m = mesh.material.get();
+        if (!m) return;
+        // three.js shadowSide: front-side materials cast with their back faces
+        depthMat.side = m->side == FrontSide ? BackSide : (m->side == BackSide ? FrontSide : DoubleSide);
+        depthMat.depthTest = depthMat.depthWrite = true;
+        setMaterial(depthMat, false, false, true, nullptr, true);
+        const float* sp = nullptr;
+        if (mesh.isSkinnedMesh()) {
+            SkinnedMesh& sm = static_cast<SkinnedMesh&>(mesh);
+            prepareSkinning(sm);
+            if (!sm.skinnedPositions.empty()) sp = sm.skinnedPositions.data();
+        }
+        Matrix4 mv;
+        if (mesh.isInstancedMesh()) {
+            InstancedMesh& im = static_cast<InstancedMesh&>(mesh);
+            Matrix4 inst, world;
+            for (int i = 0; i < im.count; i++) {
+                im.getMatrixAt(i, inst);
+                world.multiplyMatrices(im.matrixWorld, inst);
+                mv.multiplyMatrices(lc.matrixWorldInverse, world);
+                setFrontFaceCW(world.determinant() < 0);
+                loadModelView(mv);
+                drawGeometry(*mesh.geometry, 0, -1, nullptr, nullptr, false, 0);
+            }
+            return;
+        }
+        mv.multiplyMatrices(lc.matrixWorldInverse, mesh.matrixWorld);
+        setFrontFaceCW(mesh.matrixWorld.determinant() < 0);
+        loadModelView(mv);
+        drawGeometry(*mesh.geometry, 0, -1, sp, nullptr, false, 0);
+    }
+    // The shadow map a receiving draw uses (first casting light in scene order), or null.
+    const ShadowLight* receiverShadow(const Material& m) {
+        if (shadowLights.empty() || !curObject || !curObject->receiveShadow) return nullptr;
+        if (!m.usesLights() || m.type == MaterialType::MeshToon) return nullptr;
+        return &shadowLights[0];
+    }
+    // Lighting-unit shadow attenuation for the uploaded slot of `l` (-1 = off).
+    void setShadowLight(Light* l) {
+        int slot = -1;
+        if (l)
+            for (int i = 0; i < uploadedCount; i++)
+                if (slots[uploaded[i]].light == l) slot = i;
+        if (slot == shadowState) return;
+        if (slot < 0) {
+            glLightingShadow3DS(0, 0);
+        } else {
+            glLightingShadow3DS(GL_SHADOW_PRIMARY_3DS | GL_SHADOW_SECONDARY_3DS, 0);
+            for (int i = 0; i < 8; i++) glLightShadow3DS(GL_LIGHT0 + i, i == slot ? GL_TRUE : GL_FALSE);
+        }
+        shadowState = slot;
+    }
+    // Planar shadows: casters flattened onto shadowMap.plane from each casting light, blended dark
+    // where receivers were drawn (stencil value 0x80 written by receivers, raised to 0x81 here).
+    void drawPlanarShadows(Scene& sc, const Camera& cam) {
+        if (planarLights.empty()) return;
+        casters.clear();
+        collectCasters(sc, nullptr);
+        if (casters.empty()) return;
+        const Plane& pl = r->shadowMap.plane;
+        Vector4 plane(pl.normal.x, pl.normal.y, pl.normal.z, pl.constant);
+        static MeshBasicMaterial sm;
+        sm.color = Color(0, 0, 0);
+        sm.transparent = true;
+        sm.depthWrite = false;
+        sm.side = DoubleSide;
+        sm.polygonOffset = true;
+        sm.polygonOffsetFactor = -1;
+        sm.polygonOffsetUnits = -4;
+        sm.stencilWrite = true;
+        sm.stencilFunc = EqualStencilFunc;
+        sm.stencilRef = 0x80;
+        sm.stencilFuncMask = 0xFF;
+        sm.stencilZPass = IncrementStencilOp;
+        sm.fog = false;
+        for (Light* l : planarLights) {
+            Vector3 lp, tp;
+            lp.setFromMatrixPosition(l->matrixWorld);
+            Vector4 L(lp.x, lp.y, lp.z, 1);
+            if (l->type == ObjectType::DirectionalLight) {
+                const DirectionalLight& dl = static_cast<const DirectionalLight&>(*l);
+                if (dl.target) tp.setFromMatrixPosition(dl.target->matrixWorld);
+                Vector3 d = lp - tp;
+                d.normalize();
+                L.set(d.x, d.y, d.z, 0);
+            }
+            // the light must be on the positive side of the plane
+            if (plane.x * L.x + plane.y * L.y + plane.z * L.z + plane.w * L.w <= 0) continue;
+            Matrix4 S = RenderUtils::planarShadowMatrix(plane, L);
+            sm.opacity = sat(r->shadowMap.planarOpacity * (l->shadow ? l->shadow->intensity : 1.0f));
+            setMaterial(sm, false, false, false, nullptr, true);
+            // Flattened on the CPU into world space (divided by w): the PICA's W-buffer depth is
+            // only right for modelviews with w = 1, and the projection onto the plane is projective
+            loadModelView(cam.matrixWorldInverse);
+            for (Drawable* d : casters) {
+                Mesh& mesh = static_cast<Mesh&>(*d);
+                const BufferAttribute* pos = mesh.geometry->position;
+                const float* sp = nullptr;
+                if (mesh.isSkinnedMesh()) {
+                    SkinnedMesh& skm = static_cast<SkinnedMesh&>(mesh);
+                    prepareSkinning(skm);
+                    if (!skm.skinnedPositions.empty()) sp = skm.skinnedPositions.data();
+                }
+                int n = pos->count;
+                if ((int)planarPos.size() < n * 3) planarPos.resize((size_t)n * 3);
+                auto flatten = [&](const Matrix4& world) {
+                    Matrix4 M;
+                    M.multiplyMatrices(S, world);
+                    const float* e = M.elements;
+                    for (int i = 0; i < n; i++) {
+                        float x = sp ? sp[i * 3] : pos->getX(i), y = sp ? sp[i * 3 + 1] : pos->getY(i), z = sp ? sp[i * 3 + 2] : pos->getZ(i);
+                        float w = e[3] * x + e[7] * y + e[11] * z + e[15];
+                        if (std::fabs(w) < 1e-6f) w = 1e-6f;
+                        float iw = 1.0f / w;
+                        float* o = &planarPos[(size_t)i * 3];
+                        o[0] = (e[0] * x + e[4] * y + e[8] * z + e[12]) * iw;
+                        o[1] = (e[1] * x + e[5] * y + e[9] * z + e[13]) * iw;
+                        o[2] = (e[2] * x + e[6] * y + e[10] * z + e[14]) * iw;
+                    }
+                    drawGeometry(*mesh.geometry, 0, -1, planarPos.data(), nullptr, false, 0);
+                };
+                if (mesh.isInstancedMesh()) {
+                    InstancedMesh& im = static_cast<InstancedMesh&>(mesh);
+                    Matrix4 inst, world;
+                    for (int i = 0; i < im.count; i++) {
+                        im.getMatrixAt(i, inst);
+                        world.multiplyMatrices(im.matrixWorld, inst);
+                        flatten(world);
+                    }
+                    continue;
+                }
+                flatten(mesh.matrixWorld);
+            }
+        }
+    }
+    std::vector<float> planarPos;
+    // Receivers of planar shadows mark the stencil buffer (0x80) where they are drawn.
+    void markPlanarReceiver() {
+        glEnable(GL_STENCIL_TEST);
+        glStencilFunc(GL_ALWAYS, 0x80, 0xFF);
+        glStencilMask(0xFF);
+        glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+        stencilOn = 1;
+        stencilKey = ~0u;
+    }
+
     // ---------------------------------------------------------------- normal maps
     struct TbnProgram {
         bool tried = false, ok = false;
@@ -2534,6 +2822,10 @@ struct Renderer::Impl {
             std::memcpy(tm[0], unit0Matrix, sizeof(float) * 16);
             sel[0] = 0;
             sel[2] = 1;
+        } else if (unit0Shadow) {
+            std::memcpy(tm[0], unit0Matrix, sizeof(float) * 16);
+            sel[0] = 0;
+            sel[1] = 1;
         }
         uniformRows(tbn.uTm0, tm[0], 3);
         uniformRows(tbn.uTm1, tm[1], 2);
@@ -2576,6 +2868,7 @@ struct Renderer::Impl {
         Material* m = sc.overrideMaterial ? sc.overrideMaterial.get() : it.material;
         if (o->onBeforeRender) o->onBeforeRender(*r, sc, const_cast<Camera&>(cam), *o);
         o->modelViewMatrix.multiplyMatrices(cam.matrixWorldInverse, o->matrixWorld);
+        curObject = o;
         if (o->isSprite()) {
             drawSprite(static_cast<Sprite&>(*o), *m, cam);
         } else if (o->isPoints()) {
@@ -2896,6 +3189,23 @@ void Renderer::render(Scene& scene, Camera& camera) {
     I.lights.clear();
     I.sortZ = sortObjects;
     I.projectObject(scene, camera);
+    // shadows: shadow maps (once per frame) or planar shadow lights
+    I.planarActive = false;
+    I.planarLights.clear();
+    I.shadowLights.clear();
+    I.curObject = nullptr;
+    if (shadowMap.enabled) {
+        if (shadowMap.type == PlanarShadowMap) {
+            for (Light* l : I.lights)
+                if (l->castShadow && (l->type == ObjectType::DirectionalLight || l->type == ObjectType::SpotLight ||
+                                      l->type == ObjectType::PointLight))
+                    I.planarLights.push_back(l);
+            I.planarActive = !I.planarLights.empty();
+        } else {
+            I.renderShadowMaps(scene);
+            if (!I.shadowLights.empty()) restoreTarget_();
+        }
+    }
     if (sortObjects) {
         std::sort(I.opaque.begin(), I.opaque.end(), [](const RenderItem& a, const RenderItem& b) {
             if (a.renderOrder != b.renderOrder) return a.renderOrder < b.renderOrder;
@@ -2939,6 +3249,7 @@ void Renderer::render(Scene& scene, Camera& camera) {
     }
     I.setupLights(camera);
     for (const RenderItem& it : I.opaque) I.drawItem(it, scene, camera);
+    if (I.planarActive) I.drawPlanarShadows(scene, camera);
     for (const RenderItem& it : I.transparent) I.drawItem(it, scene, camera);
     // leave GL in a predictable state for user code
     I.setDepthMask(true);
@@ -3007,6 +3318,23 @@ void RenderTarget::dispose() {
     glFramebuffer_ = glDepth_ = 0;
     if (texture) texture->glTexture_ = 0;
     glWidth_ = glHeight_ = 0;
+}
+
+}  // namespace three
+
+namespace three {
+
+// Rebinds the current target (render target or screen + eye) and viewport after an offscreen
+// pass (shadow maps).
+void Renderer::restoreTarget_() {
+    if (renderTarget_) {
+        glBindFramebuffer(GL_FRAMEBUFFER, renderTarget_->glFramebuffer_);
+    } else {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        gl3dsSelectScreen(screen_ == Screen::Top ? GL3DS_SCREEN_TOP : GL3DS_SCREEN_BOTTOM);
+        if (screen_ == Screen::Top) gl3dsSelectEye(eye_ == Eye::Left ? GL3DS_EYE_LEFT : GL3DS_EYE_RIGHT);
+    }
+    glViewport(viewport_[0], viewport_[1], viewport_[2], viewport_[3]);
 }
 
 }  // namespace three

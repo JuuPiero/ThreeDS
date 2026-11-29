@@ -12,6 +12,7 @@
 #include "../cameras/Camera.h"
 #include "../constants.h"
 #include "../math/Color.h"
+#include "../math/Geometry3.h"
 #include "../math/Vector2.h"
 #include "../math/Vector4.h"
 #include "../scenes/Scene.h"
@@ -47,6 +48,21 @@ public:
     // InstancedMesh: geometries with at most this many vertices are pre-transformed into one
     // vertex buffer (rebuilt only when instance data change); larger ones draw per instance.
     int instanceBatchMaxVertices = 128;
+
+    // Shadows (three.js renderer.shadowMap). Default type: PICA shadow maps (depth textures rendered
+    // from DirectionalLight / SpotLight shadow cameras once per frame, compared on texture unit 0;
+    // one shadow light per receiving object, chosen in light order). PlanarShadowMap (ThreeDS
+    // extension): casters are flattened onto `plane` from each casting light and blended dark
+    // (opacity = planarOpacity * light.shadow->intensity) only where receiveShadow objects were drawn
+    // (stencil); works everywhere, but only on that plane.
+    struct ShadowMap {
+        bool enabled = false;
+        ShadowMapType type = PCFShadowMap;
+        bool autoUpdate = true;
+        bool needsUpdate = false;
+        Plane plane{Vector3(0, 1, 0), 0};
+        float planarOpacity = 0.5f;
+    } shadowMap;
 
     struct Info {
         struct { unsigned frame = 0, calls = 0, triangles = 0, points = 0, lines = 0; } render;
@@ -101,6 +117,7 @@ public:
     struct Impl;
 
 private:
+    void restoreTarget_();
     std::unique_ptr<Impl> impl_;
     Screen screen_ = Screen::Top;
     Eye eye_ = Eye::Left;
