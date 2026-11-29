@@ -304,11 +304,15 @@ struct CombinerStage {
 };
 
 // A vertex shader + fragment stage with uniforms by name (three.js ShaderMaterial).
-//  - vertexShader / fragmentShader: GLSL ES sources, compiled through glShaderSource /
-//    glCompileShader when Opengl3DS has a GLSL compiler (not yet: see README); until then
-//  - vertexShaderBinary: a picasso .shbin (the backend available today), and
+//  - vertexShader / fragmentShader: GLSL ES 1.00 / 3.00 sources (three.js style). Opengl3DS loads
+//    the program baked at build time for these exact texts (examples/common.mk bakes
+//    source/shaders/*.vert + *.frag with glsl2pica --bake) and compiles other texts on the
+//    device (runtime compiler, when linked). The fragment shader is lowered onto the combiners;
+//    gl_Position is in GL clip space (no clip fix needed).
+//  - or vertexShaderBinary: a picasso .shbin, with
 //  - combiners: PICA texture combiner stages standing in for the fragment shader.
-// Built-in uniforms set when the shader declares them: projectionMatrix (PICA clip fix applied),
+// Built-in uniforms set when the shader declares them: projectionMatrix (PICA clip fix applied
+// for picasso shaders only),
 // modelViewMatrix, modelMatrix, viewMatrix, normalMatrix (3 rows), cameraPosition. Uniforms are
 // bound by name (glGetUniformLocation). Attributes by name: position, normal, uv, uv1, color,
 // skinIndex, skinWeight.
@@ -323,8 +327,8 @@ public:
         vertexShaderEntry = entry;
         needsUpdate = true;
     }
-    std::string vertexShader;               // GLSL ES source (future Opengl3DS GLSL compiler)
-    std::string fragmentShader;             // GLSL ES source (future; mapped onto the combiners)
+    std::string vertexShader;               // GLSL ES source (baked or compiled by Opengl3DS)
+    std::string fragmentShader;             // GLSL ES source (lowered onto the combiners)
     std::vector<uint8_t> vertexShaderBinary;// picasso .shbin bytes
     int vertexShaderEntry = 0;              // DVLE index (several shaders in one shbin)
     std::vector<uint8_t> geometryShaderBinary;  // optional .shbin with a geometry shader

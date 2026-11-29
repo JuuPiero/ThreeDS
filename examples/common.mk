@@ -3,6 +3,9 @@
 #     include ../common.mk
 # Sources: source/*.cpp, *.v.pica (picasso shaders, embedded as <name>_shbin.h);
 # romfs/ (optional) is packed into the .3dsx.
+# GLSL for ShaderMaterial: source/shaders/<name>.vert + <name>.frag are baked at build time by
+# Opengl3DS's glsl2pica --bake into baked_shaders.c / .h (sources as <name>_vert / <name>_frag
+# strings, program containers registered by hash): ShaderMaterial loads them without compiling.
 # OPENGL3DS = Opengl3DS checkout (default ../../../Opengl3DS next to ThreeDS).
 #---------------------------------------------------------------------------------
 .SUFFIXES:
@@ -44,12 +47,15 @@ export DEPSDIR := $(CURDIR)/$(BUILD)
 
 CPPFILES  := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
 PICAFILES := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.v.pica)))
+SHADERVERT := $(wildcard $(CURDIR)/source/shaders/*.vert)
+export BAKEINPUTS := $(foreach v,$(SHADERVERT),$(v) $(v:.vert=.frag))
+export GLSL2PICA := $(OPENGL3DS)/tools/bin/glsl2pica$(if $(wildcard $(OPENGL3DS)/tools/bin/glsl2pica.exe),.exe,)
 
 export LD := $(CXX)
-export OFILES_SOURCES := $(CPPFILES:.cpp=.o)
+export OFILES_SOURCES := $(CPPFILES:.cpp=.o) $(if $(SHADERVERT),baked_shaders.o,)
 export OFILES_BIN     := $(PICAFILES:.v.pica=.shbin.o)
 export OFILES         := $(OFILES_BIN) $(OFILES_SOURCES)
-export HFILES         := $(PICAFILES:.v.pica=_shbin.h)
+export HFILES         := $(PICAFILES:.v.pica=_shbin.h) $(if $(SHADERVERT),baked_shaders.h,)
 export INCLUDE  := $(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) -I$(THREEDS)/include \
                    -I$(OPENGL3DS)/include $(foreach dir,$(CTRULIB),-I$(dir)/include) -I$(CURDIR)/$(BUILD)
 export LIBPATHS := -L$(THREEDS)/lib -L$(OPENGL3DS)/lib $(foreach dir,$(CTRULIB),-L$(dir)/lib)
@@ -81,6 +87,10 @@ $(OUTPUT).elf : $(OFILES) $(THREEDS)/lib/libthreeds.a $(OPENGL3DS)/lib/libopengl
 %.shbin.o %_shbin.h : %.shbin
 	@echo $(notdir $<)
 	@$(bin2o)
+
+baked_shaders.c baked_shaders.h : $(BAKEINPUTS)
+	@echo baking GLSL: $(notdir $(BAKEINPUTS))
+	@$(GLSL2PICA) --bake baked_shaders.c $(BAKEINPUTS)
 
 -include $(DEPSDIR)/*.d
 

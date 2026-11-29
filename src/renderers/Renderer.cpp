@@ -265,8 +265,9 @@ struct EdgeCache {
 // ShaderMaterial program
 struct ShaderProgram {
     uint32_t version = ~0u;
-    GLuint program = 0, vs = 0, gs = 0;
+    GLuint program = 0, vs = 0, gs = 0, fs = 0;
     bool ok = false;
+    bool glsl = false;     // GLSL program: gl_Position in GL clip space (Opengl3DS applies the clip fix)
     GLint uProj = -1, uMV = -1, uModel = -1, uView = -1, uNormal = -1, uCamPos = -1;
     GLint aPos = -1, aNormal = -1, aUv = -1, aUv1 = -1, aColor = -1, aSkinIndex = -1, aSkinWeight = -1;
     std::map<std::string, GLint> uniforms;
@@ -274,6 +275,7 @@ struct ShaderProgram {
         if (program) glDeleteProgram(program);
         if (vs) glDeleteShader(vs);
         if (gs) glDeleteShader(gs);
+        if (fs) glDeleteShader(fs);
     }
 };
 
@@ -914,6 +916,7 @@ struct Renderer::Impl {
         }
         float amb[4] = {sat(ambient[0]), sat(ambient[1]), sat(ambient[2]), 1};
         glLightModelfv(GL_LIGHT_MODEL_AMBIENT, amb);
+        glLightModeli(GL_LIGHT_MODEL_LOCAL_VIEWER, GL_TRUE);   // three.js: view-dependent specular
         perObjectLights = slots.size() > 8;
         uploadedCount = -1;
         if (!perObjectLights) {
@@ -1867,19 +1870,32 @@ struct Renderer::Impl {
             glShaderBinary(1, &sp->vs, GL_SHADER_BINARY_PICA_3DS, m.vertexShaderBinary.data(), (GLsizei)m.vertexShaderBinary.size());
             if (m.vertexShaderEntry) gl3dsShaderEntry(sp->vs, m.vertexShaderEntry);
         } else if (!m.vertexShader.empty()) {
-            // GLSL path: needs a GLSL compiler in Opengl3DS (see README)
+            // GLSL: Opengl3DS loads the program baked at build time for these exact sources
+            // (glsl2pica --bake, see examples/common.mk) or compiles them on the device
+            sp->glsl = true;
             const char* src = m.vertexShader.c_str();
             glShaderSource(sp->vs, 1, &src, nullptr);
             glCompileShader(sp->vs);
+            if (!m.fragmentShader.empty()) {
+                sp->fs = glCreateShader(GL_FRAGMENT_SHADER);
+                const char* fsrc = m.fragmentShader.c_str();
+                glShaderSource(sp->fs, 1, &fsrc, nullptr);
+                glCompileShader(sp->fs);
+            }
         }
         GLint ok = 0;
         glGetShaderiv(sp->vs, GL_COMPILE_STATUS, &ok);
+        if (ok && sp->fs) glGetShaderiv(sp->fs, GL_COMPILE_STATUS, &ok);
         if (!ok) {
-            std::printf("ThreeDS: ShaderMaterial vertex shader unavailable (binary missing or GLSL not supported)\n");
+            char log[512] = "";
+            glGetShaderInfoLog(sp->vs, sizeof(log), nullptr, log);
+            if (!log[0] && sp->fs) glGetShaderInfoLog(sp->fs, sizeof(log), nullptr, log);
+            std::printf("ThreeDS: ShaderMaterial shader unavailable: %s\n", log[0] ? log : "no binary");
             return nullptr;
         }
         sp->program = glCreateProgram();
         glAttachShader(sp->program, sp->vs);
+        if (sp->fs) glAttachShader(sp->program, sp->fs);
         if (!m.geometryShaderBinary.empty()) {
             sp->gs = glCreateShader(GL_GEOMETRY_SHADER);
             glShaderBinary(1, &sp->gs, GL_SHADER_BINARY_PICA_3DS, m.geometryShaderBinary.data(), (GLsizei)m.geometryShaderBinary.size());
@@ -1890,7 +1906,9 @@ struct Renderer::Impl {
         glLinkProgram(sp->program);
         glGetProgramiv(sp->program, GL_LINK_STATUS, &ok);
         if (!ok) {
-            std::printf("ThreeDS: ShaderMaterial link failed\n");
+            char log[512] = "";
+            glGetProgramInfoLog(sp->program, sizeof(log), nullptr, log);
+            std::printf("ThreeDS: ShaderMaterial link failed: %s\n", log);
             return nullptr;
         }
         GLuint p = sp->program;
@@ -1939,7 +1957,7 @@ struct Renderer::Impl {
         if (sp->uProj >= 0) {
             float pm[16];
             std::memcpy(pm, cam.projectionMatrix.elements, sizeof(pm));
-            gl3dsFixProjection(pm);
+            if (!sp->glsl) gl3dsFixProjection(pm);   // picasso shaders write PICA clip space
             glUniformMatrix4fv(sp->uProj, 1, GL_FALSE, pm);
         }
         if (sp->uMV >= 0) glUniformMatrix4fv(sp->uMV, 1, GL_FALSE, mesh.modelViewMatrix.elements);
