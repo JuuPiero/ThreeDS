@@ -4,9 +4,11 @@
 #include "three/postprocessing/EffectComposer.h"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include "three/extras/RenderUtils.h"
 #include "three/geometries/Geometries.h"
 #include "post_shbin.h"
+#include "post_lut_shbin.h"
 
 namespace three {
 
@@ -314,6 +316,118 @@ void BloomPass::render(Renderer& renderer, RenderTarget* writeBuffer, RenderTarg
     material->textures[1] = a_->texture;
     uvTransform_[1] = regionOf(a_.get(), 0, 0);
     draw(renderer, renderToScreen ? nullptr : writeBuffer);
+}
+
+// ------------------------------------------------------------------------------ ColorGradingPass
+
+ColorGradingPass::ColorGradingPass() : curve(256) {
+    for (int i = 0; i < 256; i++) curve[(size_t)i] = i / 255.0f;
+    lut_ = ShaderMaterial::create(post_lut_shbin, post_lut_shbin_size);
+    lut_->depthTest = false;
+    lut_->depthWrite = false;
+    lut_->fog = false;
+    lut_->uniforms["uvTransform"] = std::vector<Vector4>{Vector4(0, 0, 1, 1), Vector4(0, 0, 1, 1), Vector4(0, 0, 1, 1)};
+}
+
+void ColorGradingPass::setCurve(float (*f)(float, void*), void* user) {
+    curve.resize(256);
+    for (int i = 0; i < 256; i++) curve[(size_t)i] = f(i / 255.0f, user);
+}
+
+void ColorGradingPass::render(Renderer& renderer, RenderTarget* writeBuffer, RenderTarget* readBuffer, float) {
+    auto sat = [](float v) { return v < 0 ? 0.0f : (v > 1 ? 1.0f : v); };
+    lut_->colorCurve.resize(256);
+    for (size_t i = 0; i < 256; i++) lut_->colorCurve[i] = sat(i < curve.size() ? curve[i] : i / 255.0f);
+    lut_->colorCurveUnit = 0;
+    std::vector<CombinerStage> st;
+    // 0: curve (lighting secondary color) * color filter; alpha from the image
+    CombinerStage s0 = stage(CombinerStage::Modulate, CombinerStage::FragmentSecondaryColor, CombinerStage::Constant);
+    s0.constant = Color(sat(colorFilter.r), sat(colorFilter.g), sat(colorFilter.b));
+    s0.funcAlpha = CombinerStage::Replace;
+    s0.srcAlpha[0] = CombinerStage::Texture0;
+    st.push_back(s0);
+    if (std::fabs(saturation - 1) > 1e-3f) {
+        st[0].writeBuffer = true;  // c, read 3 stages later
+        // h = c / 2 + 0.5, lum = dot3(h, 0.5 + w / 2) = sum(c * w)
+        CombinerStage h;
+        h.func = CombinerStage::MultiplyAdd;
+        h.src[0] = CombinerStage::Previous;
+        h.src[1] = CombinerStage::Constant;
+        h.src[2] = CombinerStage::Constant;
+        h.op[2] = CombinerStage::SrcAlpha;
+        h.constant = Color(0.5f, 0.5f, 0.5f);
+        h.constantAlpha = 0.5f;
+        st.push_back(h);
+        CombinerStage l;
+        l.func = CombinerStage::Dot3RGB;
+        l.src[0] = CombinerStage::Previous;
+        l.src[1] = CombinerStage::Constant;
+        l.constant = Color(0.5f + 0.2126f / 2, 0.5f + 0.7152f / 2, 0.5f + 0.0722f / 2);
+        st.push_back(l);
+        if (saturation < 1) {
+            // c * s + lum * (1 - s)
+            CombinerStage m;
+            m.func = CombinerStage::Interpolate;
+            m.src[0] = CombinerStage::PreviousBuffer;
+            m.src[1] = CombinerStage::Previous;
+            m.src[2] = CombinerStage::Constant;
+            float s = sat(saturation);
+            m.constant = Color(s, s, s);
+            st.push_back(m);
+        } else {
+            // c + k * max(c - lum, 0)
+            CombinerStage d;
+            d.func = CombinerStage::Subtract;
+            d.src[0] = CombinerStage::PreviousBuffer;
+            d.src[1] = CombinerStage::Previous;
+            st.push_back(d);
+            CombinerStage a;
+            a.func = CombinerStage::MultiplyAdd;
+            a.src[0] = CombinerStage::Previous;
+            a.src[1] = CombinerStage::Constant;
+            a.src[2] = CombinerStage::PreviousBuffer;
+            float k = sat(saturation - 1);
+            a.constant = Color(k, k, k);
+            st.push_back(a);
+        }
+    }
+    bool vig = vignetteIntensity > 0;
+    if (vig) {
+        float aspect = (readBuffer->viewport.z > 0 ? readBuffer->viewport.z : (float)readBuffer->width) /
+                       (readBuffer->viewport.w > 0 ? readBuffer->viewport.w : (float)readBuffer->height);
+        float key[6] = {vignetteIntensity, vignetteSmoothness, vignetteCenter.x, vignetteCenter.y, vignetteRounded ? aspect : 1, 0};
+        if (!vignette_ || std::memcmp(key, vignetteKey_, sizeof(key)) != 0) {
+            // the mask over the image (uv 0..1): 1 = untouched, 0 = vignette color
+            const int n = 64;
+            std::vector<uint8_t> px((size_t)n * n);
+            float k3 = vignetteIntensity * 3, p = vignetteSmoothness * 5;
+            for (int y = 0; y < n; y++)
+                for (int x = 0; x < n; x++) {
+                    float dx = std::fabs((x + 0.5f) / n - vignetteCenter.x) * k3 * key[4];
+                    float dy = std::fabs((y + 0.5f) / n - vignetteCenter.y) * k3;
+                    float v = std::pow(sat(1 - (dx * dx + dy * dy)), p);
+                    px[(size_t)y * n + x] = (uint8_t)std::lround(sat(v) * 255);
+                }
+            vignette_ = std::make_shared<DataTexture>(std::move(px), n, n, LuminanceFormat);
+            vignette_->magFilter = LinearFilter;
+            vignette_->minFilter = LinearFilter;
+            std::memcpy(vignetteKey_, key, sizeof(key));
+        }
+        // prev * v + color * (1 - v)
+        CombinerStage s;
+        s.func = CombinerStage::Interpolate;
+        s.src[0] = CombinerStage::Previous;
+        s.src[1] = CombinerStage::Constant;
+        s.src[2] = CombinerStage::Texture1;
+        s.constant = Color(sat(vignetteColor.r), sat(vignetteColor.g), sat(vignetteColor.b));
+        st.push_back(s);
+    }
+    lut_->combiners = st;
+    lut_->textures[0] = readBuffer->texture;
+    lut_->textures[1] = vig ? Ptr<Texture>(vignette_) : nullptr;
+    uvTransform_[0] = regionOf(readBuffer, 0, 0);
+    uvTransform_[1] = Vector4(0, 0, 1, 1);
+    drawQuad(renderer, quad, lut_, uvTransform_, renderToScreen ? nullptr : writeBuffer);
 }
 
 }  // namespace three

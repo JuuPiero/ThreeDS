@@ -400,6 +400,14 @@ public:
     // Enables PICA fragment lighting (the shader must output view + normalquat): the combiner
     // sources FragmentPrimaryColor / FragmentSecondaryColor then hold the lit colors.
     bool lights = false;
+    // ThreeDS extension (ColorGradingPass): a per-channel curve applied to an image through PICA
+    // fragment lighting. With 256 values in `colorCurve` (output for the input i / 255), texture
+    // unit `colorCurveUnit` is read by the lighting unit as a normal map (N = rgb * 2 - 1; the
+    // vertex shader must output an identity normal quaternion, see post_lut.v.pica) and three
+    // lights along the eye axes evaluate the material table over L.N, so FragmentSecondaryColor =
+    // (curve(r), curve(g), curve(b)) — an exact 1D LUT per pixel, which the combiners can't do.
+    std::vector<float> colorCurve;
+    int colorCurveUnit = 0;
     bool uniformsNeedUpdate = true;
     Ptr<Material> clone() const override { return std::make_shared<ShaderMaterial>(*this); }
 

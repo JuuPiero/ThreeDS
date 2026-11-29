@@ -120,6 +120,37 @@ private:
     float gradientOffset_ = -1;
 };
 
+// Color grading in one pass (ThreeDS extension; three.js has LUTPass with a 3D LUT texture): a
+// per-channel curve evaluated exactly per pixel (256-entry table, the PICA fragment lighting
+// lookup table over L.N with the image read as a bump map, see ShaderMaterial::colorCurve), then a
+// color filter, saturation and a vignette on the combiners. The curve can hold anything that acts
+// on each channel alone: exposure, contrast, tone mapping, the linear -> sRGB encoding. The image
+// is read once (unit 0 = the read buffer, unit 1 = the vignette mask).
+class ColorGradingPass : public FullScreenPass {
+public:
+    ColorGradingPass();
+    // output for the channel value i / 255 (same table for r, g and b); identity by default
+    std::vector<float> curve;
+    void setCurve(float (*f)(float x, void* user), void* user = nullptr);
+    Color colorFilter{1, 1, 1};   // multiplies the curve's result
+    // 0 = gray, 1 = unchanged, up to 2 (above 1 only channels above the luminance are pushed up:
+    // the combiners clamp each step to 0..1)
+    float saturation = 1;
+    // Vignette (URP's): color *= mix(vignetteColor, 1, pow(saturate(1 - |d|^2), smoothness * 5))
+    // with d = |uv - center| * intensity * 3 (x * aspect when rounded); 0 = off
+    float vignetteIntensity = 0;
+    float vignetteSmoothness = 0.2f;
+    Vector2 vignetteCenter{0.5f, 0.5f};
+    Color vignetteColor{0, 0, 0};
+    bool vignetteRounded = false;
+    void render(Renderer& renderer, RenderTarget* writeBuffer, RenderTarget* readBuffer, float deltaTime) override;
+
+private:
+    Ptr<ShaderMaterial> lut_;
+    Ptr<DataTexture> vignette_;
+    float vignetteKey_[6] = {-1, -1, -1, -1, -1, -1};
+};
+
 // Glow around bright areas: bright pass (color - threshold, rescaled) into a quarter-size target,
 // separable 3-tap blurs (bilinear taps 1.5 texels apart, `iterations` times), added back with
 // `strength`. three.js has UnrealBloomPass (mip chain + gaussian kernels): this is the cheap
