@@ -75,9 +75,23 @@ third_party/                    stb_image.h, font8x8_basic.h
   the Opengl3DS ring, modelview = identity). `pixelToView` uses the projection (w = P[11] z + P[15]) so it
   works for off-axis stereo and ortho. Line segments are clipped to the near plane first.
 - **Sprites**: one shared quad VBO and a per-sprite modelview T(mvPos) * Rz * S * T(0.5 - center).
-- **InstancedMesh**: geometry <= `instanceBatchMaxVertices` and total <= 65535 vertices -> pre-transformed
-  interleaved VBO rebuilt only when instanceMatrix / instanceColor / geometry versions change; otherwise
-  one draw per instance (culled). Culling bounds recomputed when instanceMatrix changes (`boundsVersion_`).
+- **InstancedMesh** (Renderer "InstancedMesh" section, `InstanceCache` per mesh, README section): each
+  instance is Static (slot of a CPU pre-transformed chunk VBO / IBO, <= 65535 vertices per chunk, geometry
+  <= `instanceBatchMaxVertices`; slots of instances drawn elsewhere get degenerate indices), Mover (matrix
+  palette: `lit_inst.v.pica`, geometry x 19 in one VBO with position.w = 4k, `inst[76]` = rows 0..2 + color
+  per instance, `view` = mesh modelview rows) or Single (one FF draw). Auto: changed in 2 consecutive frames
+  -> mover (if a similarity transform with det > 0: normals go through the matrix), quiet 30 frames ->
+  back to its slot. Changes come from `InstancedMesh::changed_` (setMatrixAt / setColorAt marks) or a
+  memcmp against `lastM` / `lastC`; updated once per renderer frame at the first draw (the frame has
+  started, so mapping the chunk buffers does not copy). Pure parts (slot vertices with cofactor normals,
+  winding flip, palette registers, similarity test) are RenderUtils + host tests. Culling: loose sphere
+  (`computeCullingSphere_`) when instanceMatrix changes; palette culls per instance only when the mesh
+  is not fully inside the frustum. Measured (Citra): static batch 0 per frame, re-transform ~12 µs per
+  24-vertex cube, palette ~2 µs per instance + ~70 µs per draw of 19.
+- **Vertex / instance colors on lit materials** multiply the diffuse before the lighting clamp (three.js):
+  material ambient / diffuse / litScale (1, 2, 4 from ambient + light registers in `setupLights`), stage 0
+  scale = litScale. This is what makes a white InstancedMesh + instance colors match Meshes with colored
+  materials (<= 3/255). Toon and baked (lines / points) colors keep the old path.
 - **Skinning on the CPU** (`SkinnedMesh::updateSkinning`): per bone a 3x4 M = bindMatrixInverse * boneMatrix
   * bindMatrix, per vertex a weighted sum of up to 4 (zero weights skipped), positions + normals,
   bounds tracked. Called from projectObject for visible meshes when `skeleton->frame` changed;
@@ -188,3 +202,9 @@ third_party/                    stb_image.h, font8x8_basic.h
   AMD iGPU (back up / restore the config). Neither GPU has VK_EXT_fragment_shader_interlock, so PICA
   shadow rendering is not emulated (OpenGL / software renderers do not start in this SDL build).
 - Heredocs with long bodies fail in the Bash tool ("unexpected EOF"): write files with the Write tool.
+- Opengl3DS before 17e7011 lit every ff_texgen draw (env-mapped / shadow-receiving lit materials) from the
+  wrong side (GLSL routed gl3ds_EyeNormal as -normal): screenshots of envmap / Standard + scene.environment
+  taken before that are wrong. Compare a lit draw through two paths (FF mesh vs instanced, -DBENCH_SHOT in
+  examples/instancing_bench) when touching shaders or lighting.
+- `deleteGLBuffer` (Renderer.cpp) deletes and clears the renderer's buffer binding cache: Opengl3DS reuses
+  buffer names, so a stale cached binding could skip binding a new buffer with the same name.

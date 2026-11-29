@@ -71,5 +71,23 @@ void toneMapCoefficients(int toneMapping, float exposure, float range, float& a,
 // Reference curves (three.js tonemapping_pars_fragment) for one channel.
 float toneMap(int toneMapping, float x, float exposure);
 
+// ---- InstancedMesh (the renderer's static batch and matrix palette; m = column-major 4x4)
+// Rotation + uniform scale without shear (tolerance 0.2 % on the squared axis lengths): normals
+// transformed by the matrix itself stay exact, the condition of the matrix palette.
+bool isSimilarityTransform(const float* m);
+// One instance pre-transformed into a static batch slot: per vertex position (3 floats) [, normal
+// (3, cofactor matrix = inverse transpose * det, sign kept: the vertex shaders normalize)] [, uv
+// (2)] [, color RGBA8 = vertexColor (3 floats, may be null) * instanceColor (3)], `stride` bytes.
+struct InstanceLayout {
+    int verts = 0, stride = 0;
+    bool normal = false, uv = false, color = false;
+};
+void writeInstanceVertices(const InstanceLayout& l, const float* m, const float* pos, const float* nrm, const float* uv,
+                           const float* vertexColors, const float* instanceColor, uint8_t* out);
+// Triangle list of a slot: indices + base, winding reversed for mirroring matrices (flip).
+void writeInstanceIndices(const uint16_t* tri, int count, uint16_t base, bool flip, uint16_t* out);
+// Matrix palette registers of an instance (lit_inst shader): rows 0..2 of m, then (r, g, b, 1).
+void paletteRegisters(const float* m, const float* color, float out[16]);
+
 }  // namespace RenderUtils
 }  // namespace three

@@ -4,6 +4,7 @@
 #include "three/extras/RenderUtils.h"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <unordered_map>
 #include "three/cameras/Camera.h"
 #include "three/constants.h"
@@ -260,6 +261,84 @@ void toneMapCoefficients(int tm, float exposure, float range, float& a, float& b
     double det = s2 * s4 - s3 * s3;
     a = (float)((f1 * s4 - f2 * s3) / det);
     b = (float)((s2 * f2 - s3 * f1) / det);
+}
+
+// ------------------------------------------------------------------------------ InstancedMesh
+
+bool isSimilarityTransform(const float* e) {
+    float l0 = e[0] * e[0] + e[1] * e[1] + e[2] * e[2];
+    float l1 = e[4] * e[4] + e[5] * e[5] + e[6] * e[6];
+    float l2 = e[8] * e[8] + e[9] * e[9] + e[10] * e[10];
+    float mx = std::max(l0, std::max(l1, l2)), tol = 2e-3f * mx;
+    if (!(mx > 0) || std::fabs(l0 - l1) > tol || std::fabs(l1 - l2) > tol || std::fabs(l0 - l2) > tol) return false;
+    float d01 = e[0] * e[4] + e[1] * e[5] + e[2] * e[6];
+    float d02 = e[0] * e[8] + e[1] * e[9] + e[2] * e[10];
+    float d12 = e[4] * e[8] + e[5] * e[9] + e[6] * e[10];
+    return std::fabs(d01) <= tol && std::fabs(d02) <= tol && std::fabs(d12) <= tol;
+}
+
+static uint32_t packRGBA8(float r, float g, float b) {
+    auto q = [](float v) { return (uint32_t)((v < 0 ? 0 : v > 1 ? 1 : v) * 255.0f + 0.5f); };
+    return q(r) | q(g) << 8 | q(b) << 16 | 0xFF000000u;
+}
+
+void writeInstanceVertices(const InstanceLayout& l, const float* e, const float* gp, const float* gn, const float* gu,
+                           const float* vcol, const float* ic, uint8_t* out) {
+    // cofactor matrix C (C * n = det * inverse transpose * n), row-major in c[]
+    float c[9] = {e[5] * e[10] - e[6] * e[9], e[2] * e[9] - e[1] * e[10], e[1] * e[6] - e[2] * e[5],
+                  e[6] * e[8] - e[4] * e[10], e[0] * e[10] - e[2] * e[8], e[2] * e[4] - e[0] * e[6],
+                  e[4] * e[9] - e[5] * e[8], e[1] * e[8] - e[0] * e[9], e[0] * e[5] - e[1] * e[4]};
+    float det = e[0] * c[0] + e[4] * c[1] + e[8] * c[2];
+    if (det < 0)
+        for (float& x : c) x = -x;
+    uint32_t rgba = 0;
+    if (l.color && !vcol) rgba = packRGBA8(ic[0], ic[1], ic[2]);
+    for (int v = 0; v < l.verts; v++) {
+        float* f = (float*)out;
+        float x = gp[0], y = gp[1], z = gp[2];
+        f[0] = e[0] * x + e[4] * y + e[8] * z + e[12];
+        f[1] = e[1] * x + e[5] * y + e[9] * z + e[13];
+        f[2] = e[2] * x + e[6] * y + e[10] * z + e[14];
+        gp += 3;
+        int o = 3;
+        if (l.normal) {
+            float a = gn[0], b = gn[1], d = gn[2];
+            f[3] = c[0] * a + c[1] * b + c[2] * d;
+            f[4] = c[3] * a + c[4] * b + c[5] * d;
+            f[5] = c[6] * a + c[7] * b + c[8] * d;
+            gn += 3;
+            o = 6;
+        }
+        if (l.uv) {
+            f[o] = gu[0];
+            f[o + 1] = gu[1];
+            gu += 2;
+            o += 2;
+        }
+        if (l.color) {
+            if (vcol) {
+                rgba = packRGBA8(vcol[0] * ic[0], vcol[1] * ic[1], vcol[2] * ic[2]);
+                vcol += 3;
+            }
+            std::memcpy(&f[o], &rgba, 4);
+        }
+        out += l.stride;
+    }
+}
+
+void writeInstanceIndices(const uint16_t* tri, int count, uint16_t base, bool flip, uint16_t* d) {
+    for (int k = 0; k + 2 < count; k += 3) {
+        d[k] = (uint16_t)(tri[k] + base);
+        d[k + 1] = (uint16_t)(tri[flip ? k + 2 : k + 1] + base);
+        d[k + 2] = (uint16_t)(tri[flip ? k + 1 : k + 2] + base);
+    }
+}
+
+void paletteRegisters(const float* e, const float* ic, float d[16]) {
+    d[0] = e[0]; d[1] = e[4]; d[2] = e[8]; d[3] = e[12];
+    d[4] = e[1]; d[5] = e[5]; d[6] = e[9]; d[7] = e[13];
+    d[8] = e[2]; d[9] = e[6]; d[10] = e[10]; d[11] = e[14];
+    d[12] = ic[0]; d[13] = ic[1]; d[14] = ic[2]; d[15] = 1;
 }
 
 }  // namespace RenderUtils

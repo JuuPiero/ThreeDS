@@ -3,6 +3,7 @@
 // authors, MIT License.
 #include "three/objects/Mesh.h"
 #include <algorithm>
+#include <cstring>
 #include "three/cameras/Camera.h"
 #include "three/core/Raycaster.h"
 
@@ -176,7 +177,7 @@ InstancedMesh::InstancedMesh(const Ptr<BufferGeometry>& g, const Ptr<Material>& 
     type = ObjectType::InstancedMesh;
     instanceMatrix = std::make_shared<BufferAttribute>(AttributeType::Float32, 16, n);
     Matrix4 id;
-    for (int i = 0; i < n; i++) setMatrixAt(i, id);
+    for (int i = 0; i < n; i++) id.toArray(instanceMatrix->floats(), i * 16);
     frustumCulled = true;
 }
 
@@ -187,6 +188,55 @@ void InstancedMesh::setColorAt(int index, const Color& c) {
         for (int i = 0; i < instanceMatrix->count * 3; i++) f[i] = 1;
     }
     c.toArray(instanceColor->floats(), index * 3);
+    markChanged_(index);
+}
+
+void InstancedMesh::computeCullingSphere_() {
+    if (!geometry->boundingSphere) geometry->computeBoundingSphere();
+    const Sphere& gs = *geometry->boundingSphere;
+    const float* M = instanceMatrix->floats();
+    float mn[3] = {1e30f, 1e30f, 1e30f}, mx[3] = {-1e30f, -1e30f, -1e30f};
+    float cx = gs.center.x, cy = gs.center.y, cz = gs.center.z;
+    for (int i = 0; i < count; i++) {
+        const float* e = M + (size_t)i * 16;
+        float c[3] = {e[0] * cx + e[4] * cy + e[8] * cz + e[12], e[1] * cx + e[5] * cy + e[9] * cz + e[13],
+                      e[2] * cx + e[6] * cy + e[10] * cz + e[14]};
+        float s0 = e[0] * e[0] + e[1] * e[1] + e[2] * e[2], s1 = e[4] * e[4] + e[5] * e[5] + e[6] * e[6];
+        float s2 = e[8] * e[8] + e[9] * e[9] + e[10] * e[10];
+        float r = gs.radius * std::sqrt(std::max(s0, std::max(s1, s2)));
+        for (int k = 0; k < 3; k++) {
+            mn[k] = std::min(mn[k], c[k] - r);
+            mx[k] = std::max(mx[k], c[k] + r);
+        }
+    }
+    Sphere s;
+    if (count > 0) {
+        s.center.set((mn[0] + mx[0]) * 0.5f, (mn[1] + mx[1]) * 0.5f, (mn[2] + mx[2]) * 0.5f);
+        float dx = mx[0] - mn[0], dy = mx[1] - mn[1], dz = mx[2] - mn[2];
+        s.radius = 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz);
+    }
+    boundingSphere = s;
+}
+
+void InstancedMesh::resize(int cap) {
+    if (cap < 0) cap = 0;
+    int old = instanceMatrix->count, keep = old < cap ? old : cap;
+    auto m = std::make_shared<BufferAttribute>(AttributeType::Float32, 16, cap);
+    m->usage = instanceMatrix->usage;
+    std::memcpy(m->floats(), instanceMatrix->floats(), (size_t)keep * 16 * sizeof(float));
+    Matrix4 id;
+    for (int i = keep; i < cap; i++) id.toArray(m->floats(), i * 16);
+    instanceMatrix = m;
+    if (instanceColor) {
+        auto c = std::make_shared<BufferAttribute>(AttributeType::Float32, 3, cap);
+        std::memcpy(c->floats(), instanceColor->floats(), (size_t)keep * 3 * sizeof(float));
+        for (int i = keep * 3; i < cap * 3; i++) c->floats()[i] = 1;
+        instanceColor = c;
+    }
+    if (count > cap) count = cap;
+    changed_.clear();
+    changedMark_.assign((size_t)cap, 0);
+    boundsVersion_ = 0xFFFFFFFFu;
 }
 
 void InstancedMesh::computeBoundingBox() {
@@ -240,6 +290,7 @@ Ptr<Object3D> InstancedMesh::clone(bool recursive) const {
     m->morphTargetInfluences = morphTargetInfluences;
     m->morphTargetDictionary = morphTargetDictionary;
     m->instanceMatrix = instanceMatrix->clone();
+    m->batching = batching;
     if (instanceColor) m->instanceColor = instanceColor->clone();
     return m;
 }
@@ -457,9 +508,10 @@ bool Frustum::intersectsObject(Object3D& object) {
     Sphere s;
     if (object.type == ObjectType::InstancedMesh) {
         InstancedMesh& im = static_cast<InstancedMesh&>(object);
-        // recomputed when the instances moved (three.js leaves this to the user)
+        // recomputed when the instances moved (three.js leaves this to the user): the loose sphere
+        // around the box of the instance spheres (one square root per instance)
         if (!im.boundingSphere || im.boundsVersion_ != im.instanceMatrix->version()) {
-            im.computeBoundingSphere();
+            im.computeCullingSphere_();
             im.boundsVersion_ = im.instanceMatrix->version();
         }
         s = *im.boundingSphere;

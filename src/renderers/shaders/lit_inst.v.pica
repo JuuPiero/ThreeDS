@@ -1,0 +1,120 @@
+; ThreeDS lit_inst: vertex shader of InstancedMesh "matrix palette" draws (PICA has no hardware
+; instancing). The vertex buffer holds the geometry repeated K times; position.w of each copy is
+; the register offset (4 * k) of its instance in `inst`: rows 0..2 of the instance matrix and the
+; instance color. One draw covers up to K = 19 instances, whose data the renderer uploads before
+; the draw. `view` = rows 0..2 of camera.matrixWorldInverse * mesh.matrixWorld.
+;
+; Same outputs as Opengl3DS's ff_lit (+ its texgen paths), so PICA fragment lighting, fog and the
+; combiners set up by the fixed-function material path work unchanged: eye-space view vector, the
+; normal as a quaternion (rotation of +Z onto it, ff_lit's formula), color = instance color *
+; vertex color. The normal is transformed by the matrices themselves, which is exact for
+; rotations and uniform scales only (the renderer sends other instances through the other paths).
+; Texture coordinates: units 1 and 2 = uv through their uv transforms; unit 0 = tm0 * (uv * sel.x
+; + eye position * sel.y + reflection * sel.z) (color map / shadow map lookup / environment cube).
+
+.fvec proj[4], view[3], tm0[3], tm1[2], tm2[2], sel
+.fvec inst[76]
+
+.constf myconst(0.0, 1.0, -1.0, 0.5)
+.alias  zeros myconst.xxxx
+.alias  ones  myconst.yyyy
+.alias  half  myconst.wwww
+
+.out outpos position
+.out outclr color
+.out outtc0 texcoord0.xy
+.out outtc0w texcoord0w o2.w
+.out outtc1 texcoord1
+.out outtc2 texcoord2
+.out outview view
+.out outnq normalquat
+
+.in inpos v0
+.in innrm v1
+.in inuv v2
+.in inclr v3
+
+.proc main
+	mova a0.x, inpos.w
+	mov r0, inpos
+	mov r0.w, ones
+
+	; instance -> mesh space
+	dp4 r1.x, inst[a0.x], r0
+	dp4 r1.y, inst[a0.x+1], r0
+	dp4 r1.z, inst[a0.x+2], r0
+	mov r1.w, ones
+
+	; eye space
+	dp4 r2.x, view[0], r1
+	dp4 r2.y, view[1], r1
+	dp4 r2.z, view[2], r1
+	mov r2.w, ones
+
+	dp4 outpos.x, proj[0], r2
+	dp4 outpos.y, proj[1], r2
+	dp4 outpos.z, proj[2], r2
+	dp4 outpos.w, proj[3], r2
+
+	; view vector towards the eye (local viewer, as ThreeDS asks the fixed-function path)
+	mov outview, -r2
+
+	mul outclr, inst[a0.x+3], inclr
+
+	; eye-space normal, normalized
+	dp3 r3.x, inst[a0.x], innrm
+	dp3 r3.y, inst[a0.x+1], innrm
+	dp3 r3.z, inst[a0.x+2], innrm
+	dp3 r14.x, view[0], r3
+	dp3 r14.y, view[1], r3
+	dp3 r14.z, view[2], r3
+	dp3 r6.x, r14, r14
+	rsq r6.x, r6.x
+	mul r14.xyz, r14.xyz, r6.x
+
+	; uv (u, v, 0, 1)
+	mov r4, zeros
+	mov r4.xy, inuv.xy
+	mov r4.w, ones
+	dp4 outtc1.x, tm1[0], r4
+	dp4 outtc1.y, tm1[1], r4
+	dp4 outtc2.x, tm2[0], r4
+	dp4 outtc2.y, tm2[1], r4
+
+	; reflection of the view direction: e - 2 (n . e) n, e = normalize(eye)
+	dp3 r12.x, r2, r2
+	rsq r12.x, r12.x
+	mul r12, r2.xyzz, r12.xxxx
+	dp3 r13.x, r14, r12
+	add r13.x, r13.x, r13.x
+	mul r7, r14.xyzz, r13.xxxx
+	add r7, r12, -r7
+	mov r7.w, ones
+
+	; unit 0 source
+	mul r8, sel.xxxx, r4
+	mul r5, sel.yyyy, r2
+	add r8, r8, r5
+	mul r5, sel.zzzz, r7
+	add r8, r8, r5
+	dp4 outtc0.x, tm0[0], r8
+	dp4 outtc0.y, tm0[1], r8
+	dp4 outtc0.w, tm0[2], r8
+
+	; quaternion rotating (0, 0, 1) onto the normal n (Opengl3DS ff_lit): (n.x, n.y, 0, 1 + n.z)
+	; normalized; n = -Z (degenerate) keeps the identity
+	mov r0, myconst.yxxx
+	add r9, ones, r14.z
+	mul r9, half, r9
+	cmp zeros, ge, ge, r9.x
+	rsq r9, r9.x
+	mul r10, half, r14
+	jmpc cmp.x, degenerate
+
+	rcp r0.z, r9.x
+	mul r0.xy, r10, r9
+
+degenerate:
+	mov outnq, r0
+	end
+.end

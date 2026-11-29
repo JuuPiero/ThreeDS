@@ -17,6 +17,7 @@
 #include "three/math/MathUtils.h"
 #include "three/objects/LOD.h"
 #include "three/objects/Mesh.h"
+#include "lit_inst_shbin.h"
 #include "lit_tbn_shbin.h"
 
 namespace three {
@@ -218,9 +219,11 @@ GLenum nativeEnum(TextureInternalFormat f, bool standardEtc1) {
     }
 }
 
+void deleteGLBuffer(GLuint& name);
 void deleteBufferHook(unsigned name, unsigned aux) {
-    if (name) glDeleteBuffers(1, &name);
-    if (aux) glDeleteBuffers(1, &aux);
+    GLuint a = name, b = aux;
+    deleteGLBuffer(a);
+    deleteGLBuffer(b);
 }
 void deleteTextureHook(unsigned name) {
     if (name) glDeleteTextures(1, &name);
@@ -258,17 +261,58 @@ struct LightTables {
     float daRange;
 };
 
-// Per-instanced-mesh batch: pre-transformed vertices in a GL buffer.
-struct InstanceBatch {
-    uint32_t matrixVersion = ~0u, colorVersion = ~0u, geometryVersion = ~0u, posVersion = ~0u;
-    int count = -1;
-    GLuint vbo = 0, ibo = 0;
-    int vertexCount = 0, indexCount = 0;
-    bool hasNormal = false, hasUv = false, hasColor = false;
-    ~InstanceBatch() {
-        if (vbo) glDeleteBuffers(1, &vbo);
-        if (ibo) glDeleteBuffers(1, &ibo);
+// The renderer's buffer binding cache (Impl::arrayBuffer / elementBuffer) must forget a deleted
+// buffer: Opengl3DS reuses names, so a new buffer could otherwise be taken for the old binding.
+GLuint* g_boundArray = nullptr;
+GLuint* g_boundElement = nullptr;
+void deleteGLBuffer(GLuint& name) {
+    if (!name) return;
+    glDeleteBuffers(1, &name);
+    if (g_boundArray && *g_boundArray == name) *g_boundArray = NONE;
+    if (g_boundElement && *g_boundElement == name) *g_boundElement = NONE;
+    name = 0;
+}
+
+// Per-InstancedMesh renderer cache (Renderer::Impl "InstancedMesh" section).
+enum InstState : uint8_t { InstHidden, InstStatic, InstMover, InstSingle };
+constexpr int kPaletteK = 19;  // instances per palette draw (lit_inst: inst[76], 4 registers each)
+struct InstanceCache {
+    struct Chunk {
+        GLuint vbo = 0, ibo = 0;
+        int first = 0, slots = 0;         // instances first .. first + slots - 1
+        uint8_t* mapV = nullptr;          // mapped while the frame's update writes
+        uint16_t* mapI = nullptr;
+    };
+    const void* matAttr = nullptr;
+    const void* colAttr = nullptr;
+    uint32_t geometryVersion = ~0u, posVersion = ~0u, nrmVersion = ~0u, uvVersion = ~0u, gcolVersion = ~0u, indexVersion = ~0u;
+    uint32_t matrixVersion = ~0u, colorVersion = ~0u;
+    unsigned frame = ~0u;
+    int mode = -1, capacity = -1, count = -1;
+    bool vertexColors = false, hasNormal = false, hasUv = false, hasColor = false;
+    bool staticOK = false, paletteOK = false, pColor = false;
+    int verts = 0, idxPer = 0, stride = 0, pStride = 0, staticCount = 0;
+    unsigned paletteMoves = 0;               // static -> mover promotions (stats)
+    std::vector<float> gpos, gnrm, guv, gcol; // geometry copy (floats)
+    std::vector<uint16_t> gidx;               // triangle list of the draw range
+    std::vector<float> lastM, lastC;          // instance data last applied (16 / 3 per instance)
+    std::vector<unsigned> changedAt;          // renderer frame of the last change
+    std::vector<uint8_t> state;               // InstState
+    std::vector<int> listPos;                 // index in movers / singles, -1
+    std::vector<int> movers, singles;
+    std::vector<float> moverData;             // per mover: matrix rows 0..2 + color (lit_inst registers)
+    std::vector<Chunk> chunks;                // static slots
+    GLuint pvbo = 0, pibo = 0;                // palette geometry (kPaletteK copies)
+    void release() {
+        for (auto& ch : chunks) {
+            deleteGLBuffer(ch.vbo);
+            deleteGLBuffer(ch.ibo);
+        }
+        chunks.clear();
+        deleteGLBuffer(pvbo);
+        deleteGLBuffer(pibo);
     }
+    ~InstanceCache() { release(); }
 };
 
 // Wireframe edges (vertex index pairs) of a geometry.
@@ -308,6 +352,7 @@ struct Renderer::Impl {
     int uploaded[8];
     int uploadedCount = -1;
     bool perObjectLights = false;
+    float litScale = 1;  // 1, 2 or 4: see setupLights
     Frustum frustum;
     Matrix4 projScreen;
     Camera* camera = nullptr;
@@ -352,6 +397,11 @@ struct Renderer::Impl {
         transparent.reserve(64);
         lights.reserve(16);
         slots.reserve(16);
+        g_boundArray = &arrayBuffer;
+        g_boundElement = &elementBuffer;
+    }
+    ~Impl() {
+        if (g_boundArray == &arrayBuffer) g_boundArray = g_boundElement = nullptr;
     }
 
     // ---------------------------------------------------------------- state helpers
@@ -1141,6 +1191,16 @@ struct Renderer::Impl {
         glLightModelfv(GL_LIGHT_MODEL_AMBIENT, amb);
         glLightModeli(GL_LIGHT_MODEL_LOCAL_VIEWER, GL_TRUE);   // three.js: view-dependent specular
         perObjectLights = slots.size() > 8;
+        // upper bound of the fragment lighting's primary color for a white material (N.L, spot and
+        // distance factors are <= 1): vertex / instance colors scale the lighting by 1 / litScale
+        // so it is not clamped before they multiply it (see setMaterial)
+        float bound = 0;
+        for (int ch = 0; ch < 3; ch++) {
+            float b = amb[ch];
+            for (const LightSlot& s : slots) b += s.color[ch];
+            bound = std::max(bound, b);
+        }
+        litScale = bound <= 1.002f ? 1.0f : bound <= 2.004f ? 2.0f : 4.0f;
         uploadedCount = -1;
         if (!perObjectLights) {
             int idx[8];
@@ -1257,7 +1317,12 @@ struct Renderer::Impl {
         float opacity = m.opacity;
         if (lit) {
             const MeshLitMaterial& lm = static_cast<const MeshLitMaterial&>(m);
-            applyLitMaterial(lm, vertexColor);
+            // vertex / instance colors multiply the diffuse color (three.js): the lighting runs
+            // with the material's ambient / diffuse divided by litScale and stage 0 multiplies by
+            // it again, so the clamp of the lighting output does not happen before the color
+            // (exact while the light sum stays <= litScale; 8-bit lighting precision / litScale)
+            float ls = (vertexColor || instanceColor) && !bakedColor && m.type != MaterialType::MeshToon ? litScale : 1.0f;
+            applyLitMaterial(lm, ls);
             // stage 0: lit color * vertex color, alpha = vertex alpha * opacity
             Stage& s0 = p.add();
             if (m.type == MaterialType::MeshToon) {
@@ -1269,6 +1334,7 @@ struct Renderer::Impl {
                 s0.src[0] = GL_FRAGMENT_PRIMARY_COLOR_3DS;
                 s0.src[1] = GL_PRIMARY_COLOR;
                 s0.func = GL_MODULATE;
+                s0.scale = ls;
             }
             s0.srcA[0] = GL_PRIMARY_COLOR;
             s0.srcA[1] = GL_CONSTANT;
@@ -1572,8 +1638,8 @@ struct Renderer::Impl {
         }
     }
 
-    void applyLitMaterial(const MeshLitMaterial& m, bool vertexColor) {
-        (void)vertexColor;
+    void applyLitMaterial(const MeshLitMaterial& m, float lightScale) {
+        const float inv = 1.0f / lightScale;
         float amb[4], dif[4], spe[4] = {0, 0, 0, 1}, emi[4] = {0, 0, 0, 1};
         float shin = 0;
         Color base = m.color;
@@ -1597,7 +1663,7 @@ struct Renderer::Impl {
             spe[1] = sat(p.specular.g * k);
             spe[2] = sat(p.specular.b * k);
         }
-        amb[0] = sat(base.r); amb[1] = sat(base.g); amb[2] = sat(base.b); amb[3] = 1;
+        amb[0] = sat(base.r) * inv; amb[1] = sat(base.g) * inv; amb[2] = sat(base.b) * inv; amb[3] = 1;
         dif[0] = amb[0]; dif[1] = amb[1]; dif[2] = amb[2]; dif[3] = 1;
         bool toon = m.type == MaterialType::MeshToon;
         if (toon) {
@@ -2171,74 +2237,589 @@ struct Renderer::Impl {
         countDraw((int)(e - s), 0);
     }
 
+    // ---------------------------------------------------------------- InstancedMesh
+    // The PICA has no hardware instancing. Each instance lives in one of three places (InstState):
+    //  - Static: a slot of a CPU pre-transformed vertex buffer (InstanceCache chunks of at most
+    //    65535 vertices, always indexed; slots of instances drawn elsewhere have degenerate indices).
+    //    The fixed-function path draws a chunk in one call with the mesh's modelview; an instance
+    //    costs nothing per frame until it changes (then only its slot is re-transformed).
+    //  - Mover: matrix palette (lit_inst shader: kPaletteK instances per draw, 4 uniform registers
+    //    each), for instances that change every frame (re-transforming them would cost
+    //    ~vertices x 70 cycles per frame; the palette costs 4 uniform vectors).
+    //  - Single: one fixed-function draw per instance (frustum culled).
+    // Auto: a changed instance is re-transformed in its slot; one changed again within 2 frames
+    // becomes a mover; a mover left alone for kInstanceQuietFrames frames goes back to its slot.
+    static constexpr unsigned kInstanceQuietFrames = 30;
+    struct {
+        bool tried = false, ok = false;
+        GLuint program = 0, vs = 0;
+        GLint uProj = -1, uView = -1, uTm0 = -1, uTm1 = -1, uTm2 = -1, uSel = -1, uInst = -1;
+        GLint aPos = -1, aNrm = -1, aUv = -1, aColor = -1;
+    } pal;
+    std::vector<float> palScratch;
+
+    bool paletteProgram() {
+        if (pal.tried) return pal.ok;
+        pal.tried = true;
+        pal.vs = glCreateShader(GL_VERTEX_SHADER);
+        glShaderBinary(1, &pal.vs, GL_SHADER_BINARY_PICA_3DS, lit_inst_shbin, (GLsizei)lit_inst_shbin_size);
+        pal.program = glCreateProgram();
+        glAttachShader(pal.program, pal.vs);
+        glLinkProgram(pal.program);
+        GLint ok = 0;
+        glGetProgramiv(pal.program, GL_LINK_STATUS, &ok);
+        if (!ok) {
+            std::printf("ThreeDS: instancing shader failed to link\n");
+            return false;
+        }
+        GLuint p = pal.program;
+        pal.uProj = glGetUniformLocation(p, "proj");
+        pal.uView = glGetUniformLocation(p, "view");
+        pal.uTm0 = glGetUniformLocation(p, "tm0");
+        pal.uTm1 = glGetUniformLocation(p, "tm1");
+        pal.uTm2 = glGetUniformLocation(p, "tm2");
+        pal.uSel = glGetUniformLocation(p, "sel");
+        pal.uInst = glGetUniformLocation(p, "inst");
+        pal.aPos = glGetAttribLocation(p, "inpos");
+        pal.aNrm = glGetAttribLocation(p, "innrm");
+        pal.aUv = glGetAttribLocation(p, "inuv");
+        pal.aColor = glGetAttribLocation(p, "inclr");
+        pal.ok = pal.aPos >= 0 && pal.uInst >= 0;
+        return pal.ok;
+    }
+
+    // Texture coordinate transforms of the units set by setMaterial, for the library shaders
+    // (lit_tbn, lit_inst): uv transform rows per unit; unit 0's source selector (uv / eye position
+    // for shadow lookups / reflection vector for cube maps) with its texgen matrix.
+    void unitTransforms(float tm[3][16], float sel[4]) {
+        for (int u = 0; u < 3; u++) {
+            Matrix4 id;
+            std::memcpy(tm[u], id.elements, sizeof(float) * 16);
+            Texture* t = unitTex[u];
+            if (t && t->hasTransform()) {
+                if (t->matrixAutoUpdate) t->updateMatrix();
+                const float* e = t->matrix.elements;
+                float m4[16] = {e[0], e[1], 0, 0, e[3], e[4], 0, 0, 0, 0, 1, 0, e[6], e[7], 0, 1};
+                std::memcpy(tm[u], m4, sizeof(m4));
+            }
+        }
+        sel[0] = 1;
+        sel[1] = sel[2] = sel[3] = 0;
+        if (unit0Env) {
+            std::memcpy(tm[0], unit0Matrix, sizeof(float) * 16);
+            sel[0] = 0;
+            sel[2] = 1;
+        } else if (unit0Shadow) {
+            std::memcpy(tm[0], unit0Matrix, sizeof(float) * 16);
+            sel[0] = 0;
+            sel[1] = 1;
+        }
+    }
+    static float det3(const float* e) {
+        return e[0] * (e[5] * e[10] - e[9] * e[6]) - e[4] * (e[1] * e[10] - e[9] * e[2]) + e[8] * (e[1] * e[6] - e[5] * e[2]);
+    }
+
+    // (Re)builds every cache of an InstancedMesh: geometry copies, static chunks, palette buffer,
+    // instance states.
+    void rebuildInstances(InstancedMesh& im, const Material& m, InstanceCache& c) {
+        BufferGeometry& g = *im.geometry;
+        c.release();
+        c.matAttr = im.instanceMatrix.get();
+        c.colAttr = im.instanceColor.get();
+        c.geometryVersion = g.version;
+        c.posVersion = g.position->version();
+        c.nrmVersion = g.normal ? g.normal->version() : 0;
+        c.uvVersion = g.uv ? g.uv->version() : 0;
+        c.gcolVersion = g.color ? g.color->version() : 0;
+        c.indexVersion = g.index ? g.index->version() : 0;
+        c.vertexColors = m.vertexColors && g.color;
+        c.mode = (int)im.batching;
+        c.capacity = im.capacity();
+        c.count = std::min(im.count, im.capacity());
+        c.matrixVersion = im.instanceMatrix->version();
+        c.colorVersion = im.instanceColor ? im.instanceColor->version() : 0;
+        c.paletteMoves = 0;
+        int verts = g.position->count;
+        c.verts = verts;
+        c.hasNormal = g.normal != nullptr;
+        c.hasUv = g.uv != nullptr;
+        c.hasColor = c.vertexColors || im.instanceColor;
+        // geometry as floats (read per transformed vertex)
+        c.gpos.resize((size_t)verts * 3);
+        c.gnrm.assign(c.hasNormal ? (size_t)verts * 3 : 0, 0);
+        c.guv.assign(c.hasUv ? (size_t)verts * 2 : 0, 0);
+        c.gcol.assign(c.vertexColors ? (size_t)verts * 3 : 0, 1);
+        for (int v = 0; v < verts; v++) {
+            c.gpos[v * 3] = g.position->getX(v);
+            c.gpos[v * 3 + 1] = g.position->getY(v);
+            c.gpos[v * 3 + 2] = g.position->getZ(v);
+            if (c.hasNormal) {
+                c.gnrm[v * 3] = g.normal->getX(v);
+                c.gnrm[v * 3 + 1] = g.normal->getY(v);
+                c.gnrm[v * 3 + 2] = g.normal->getZ(v);
+            }
+            if (c.hasUv) {
+                c.guv[v * 2] = g.uv->getX(v);
+                c.guv[v * 2 + 1] = g.uv->getY(v);
+            }
+            if (c.vertexColors) {
+                c.gcol[v * 3] = g.color->getX(v);
+                c.gcol[v * 3 + 1] = g.color->getY(v);
+                c.gcol[v * 3 + 2] = g.color->getZ(v);
+            }
+        }
+        // triangle list (draw range applied)
+        int total = g.index ? g.index->count : verts;
+        int s = std::max(0, g.drawRange.start);
+        long e = std::min<long>(total, (long)g.drawRange.start + (long)g.drawRange.count);
+        c.gidx.clear();
+        for (long k = s; k < e; k++) c.gidx.push_back((uint16_t)(g.index ? g.index->getIndex((int)k) : (uint32_t)k));
+        c.gidx.resize(c.gidx.size() / 3 * 3);
+        c.idxPer = (int)c.gidx.size();
+        InstanceBatching mode = im.batching;
+        c.staticOK = mode != InstanceBatching::PerInstance && verts > 0 && verts <= r->instanceBatchMaxVertices && verts <= 65535 &&
+                     c.idxPer > 0;
+        c.paletteOK = (mode == InstanceBatching::Auto || mode == InstanceBatching::Palette) && verts > 0 &&
+                      (long)verts * kPaletteK <= 65535 && c.idxPer > 0 && paletteProgram();
+        c.stride = 12 + (c.hasNormal ? 12 : 0) + (c.hasUv ? 8 : 0) + (c.hasColor ? 4 : 0);
+        int cap = c.capacity;
+        c.lastM.assign((size_t)cap * 16, 0);
+        c.lastC.assign((size_t)cap * 3, 1);
+        c.changedAt.assign((size_t)cap, 0);
+        c.state.assign((size_t)cap, InstHidden);
+        c.listPos.assign((size_t)cap, -1);
+        c.movers.clear();
+        c.moverData.clear();
+        c.singles.clear();
+        c.staticCount = 0;
+        if (c.staticOK && cap > 0) {
+            int per = std::min(cap, 65535 / verts);
+            for (int first = 0; first < cap; first += per) {
+                InstanceCache::Chunk ch;
+                ch.first = first;
+                ch.slots = std::min(per, cap - first);
+                glGenBuffers(1, &ch.vbo);
+                glGenBuffers(1, &ch.ibo);
+                bindArrayBuffer(ch.vbo);
+                glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)ch.slots * verts * c.stride, nullptr, GL_DYNAMIC_DRAW);
+                bindElementBuffer(ch.ibo);
+                glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)ch.slots * c.idxPer * 2, nullptr, GL_DYNAMIC_DRAW);
+                c.chunks.push_back(ch);
+            }
+        }
+        if (c.paletteOK) buildPaletteBuffer(c);
+        // every instance in place (all slots of the static chunks written once)
+        const float* M = im.instanceMatrix->floats();
+        const float* C = im.instanceColor ? im.instanceColor->floats() : nullptr;
+        for (int i = 0; i < cap; i++) {
+            std::memcpy(&c.lastM[(size_t)i * 16], M + (size_t)i * 16, 64);
+            if (C) std::memcpy(&c.lastC[(size_t)i * 3], C + (size_t)i * 3, 12);
+            c.changedAt[i] = frameId - 1000;
+            if (i < c.count) place(c, i, mode == InstanceBatching::Palette && eligible(c, i) ? InstMover : (c.staticOK ? InstStatic : InstMover));
+        }
+        unmapChunks(c);
+        im.clearChanged_();
+    }
+
+    // palette vertex buffer: the geometry kPaletteK times, position.w = 4 * copy (register offset)
+    void buildPaletteBuffer(InstanceCache& c) {
+        int verts = c.verts;
+        c.pColor = c.vertexColors;
+        c.pStride = (4 + 3 + 2 + (c.pColor ? 4 : 0)) * 4;
+        int fl = c.pStride / 4;
+        std::vector<float> data((size_t)verts * kPaletteK * fl, 0.0f);
+        for (int k = 0; k < kPaletteK; k++)
+            for (int v = 0; v < verts; v++) {
+                float* d = &data[((size_t)k * verts + v) * fl];
+                d[0] = c.gpos[v * 3];
+                d[1] = c.gpos[v * 3 + 1];
+                d[2] = c.gpos[v * 3 + 2];
+                d[3] = (float)(4 * k);
+                if (c.hasNormal) {
+                    d[4] = c.gnrm[v * 3];
+                    d[5] = c.gnrm[v * 3 + 1];
+                    d[6] = c.gnrm[v * 3 + 2];
+                }
+                if (c.hasUv) {
+                    d[7] = c.guv[v * 2];
+                    d[8] = c.guv[v * 2 + 1];
+                }
+                if (c.pColor) {
+                    d[9] = c.gcol[v * 3];
+                    d[10] = c.gcol[v * 3 + 1];
+                    d[11] = c.gcol[v * 3 + 2];
+                    d[12] = 1;
+                }
+            }
+        std::vector<uint16_t> idx((size_t)c.idxPer * kPaletteK);
+        for (int k = 0; k < kPaletteK; k++)
+            for (int j = 0; j < c.idxPer; j++) idx[(size_t)k * c.idxPer + j] = (uint16_t)(c.gidx[j] + k * verts);
+        glGenBuffers(1, &c.pvbo);
+        glGenBuffers(1, &c.pibo);
+        bindArrayBuffer(c.pvbo);
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(data.size() * 4), data.data(), GL_STATIC_DRAW);
+        bindElementBuffer(c.pibo);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(idx.size() * 2), idx.data(), GL_STATIC_DRAW);
+    }
+
+    bool eligible(const InstanceCache& c, int i) const {
+        if (!c.paletteOK) return false;
+        const float* e = &c.lastM[(size_t)i * 16];
+        return det3(e) > 0 && RenderUtils::isSimilarityTransform(e);
+    }
+
+    // mapped chunk storage (written while the frame's GPU work has not started: no copy unless the
+    // buffer is still in use)
+    uint8_t* chunkVerts(InstanceCache& c, InstanceCache::Chunk& ch) {
+        if (!ch.mapV) {
+            bindArrayBuffer(ch.vbo);
+            ch.mapV = (uint8_t*)glMapBufferRange(GL_ARRAY_BUFFER, 0, (GLsizeiptr)ch.slots * c.verts * c.stride, GL_MAP_WRITE_BIT);
+        }
+        return ch.mapV;
+    }
+    uint16_t* chunkIndices(InstanceCache& c, InstanceCache::Chunk& ch) {
+        if (!ch.mapI) {
+            bindElementBuffer(ch.ibo);
+            ch.mapI = (uint16_t*)glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, 0, (GLsizeiptr)ch.slots * c.idxPer * 2, GL_MAP_WRITE_BIT);
+        }
+        return ch.mapI;
+    }
+    void unmapChunks(InstanceCache& c) {
+        for (auto& ch : c.chunks) {
+            if (ch.mapV) {
+                bindArrayBuffer(ch.vbo);
+                glUnmapBuffer(GL_ARRAY_BUFFER);
+                ch.mapV = nullptr;
+            }
+            if (ch.mapI) {
+                bindElementBuffer(ch.ibo);
+                glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER);
+                ch.mapI = nullptr;
+            }
+        }
+    }
+
+    // pre-transforms instance i into its static slot (vertices + indices, winding flipped for
+    // mirroring matrices)
+    void writeSlot(InstanceCache& c, int i) {
+        InstanceCache::Chunk& ch = c.chunks[i / c.chunks[0].slots];
+        int slot = i - ch.first;
+        uint8_t* vb = chunkVerts(c, ch);
+        uint16_t* ib = chunkIndices(c, ch);
+        if (!vb || !ib) return;
+        const float* e = &c.lastM[(size_t)i * 16];
+        RenderUtils::InstanceLayout l;
+        l.verts = c.verts;
+        l.stride = c.stride;
+        l.normal = c.hasNormal;
+        l.uv = c.hasUv;
+        l.color = c.hasColor;
+        RenderUtils::writeInstanceVertices(l, e, c.gpos.data(), c.gnrm.data(), c.guv.data(), c.vertexColors ? c.gcol.data() : nullptr,
+                                           &c.lastC[(size_t)i * 3], vb + (size_t)slot * c.verts * c.stride);
+        RenderUtils::writeInstanceIndices(c.gidx.data(), c.idxPer, (uint16_t)(slot * c.verts), det3(e) < 0, ib + (size_t)slot * c.idxPer);
+    }
+    // degenerate indices: the slot draws nothing
+    void collapseSlot(InstanceCache& c, int i) {
+        int ci = i / c.chunks[0].slots;
+        InstanceCache::Chunk& ch = c.chunks[ci];
+        uint16_t* ib = chunkIndices(c, ch);
+        if (ib) std::memset(ib + (size_t)(i - ch.first) * c.idxPer, 0, (size_t)c.idxPer * 2);
+    }
+
+    void setMoverData(InstanceCache& c, int i) {
+        RenderUtils::paletteRegisters(&c.lastM[(size_t)i * 16], &c.lastC[(size_t)i * 3], &c.moverData[(size_t)c.listPos[i] * 16]);
+    }
+
+    // moves instance i to `to` (Mover falls back to Single when it is not palette-eligible)
+    void place(InstanceCache& c, int i, InstState to) {
+        if (to == InstMover && !eligible(c, i)) to = c.staticOK && c.mode != (int)InstanceBatching::PerInstance ? InstStatic : InstSingle;
+        if (to == InstStatic && !c.staticOK) to = InstSingle;
+        InstState from = (InstState)c.state[i];
+        if (from == to && from != InstSingle) {
+            if (to == InstStatic) writeSlot(c, i);
+            else setMoverData(c, i);
+            return;
+        }
+        if (from == to) return;
+        // leave
+        if (from == InstHidden) {
+        } else if (from == InstStatic) {
+            collapseSlot(c, i);
+            c.staticCount--;
+        } else {
+            std::vector<int>& list = from == InstMover ? c.movers : c.singles;
+            int p = c.listPos[i];
+            if (p >= 0 && p < (int)list.size() && list[p] == i) {
+                int last = list.back();
+                list[p] = last;
+                c.listPos[last] = p;
+                if (from == InstMover) {
+                    std::memcpy(&c.moverData[(size_t)p * 16], &c.moverData[(list.size() - 1) * 16], 64);
+                    c.moverData.resize(c.moverData.size() - 16);
+                }
+                list.pop_back();
+            }
+            c.listPos[i] = -1;
+        }
+        // enter
+        c.state[i] = (uint8_t)to;
+        if (to == InstStatic) {
+            writeSlot(c, i);
+            c.staticCount++;
+        } else if (to == InstMover) {
+            c.listPos[i] = (int)c.movers.size();
+            c.movers.push_back(i);
+            c.moverData.resize(c.moverData.size() + 16);
+            setMoverData(c, i);
+        } else if (to == InstSingle) {
+            c.listPos[i] = (int)c.singles.size();
+            c.singles.push_back(i);
+        }
+    }
+
+    // instance i changed (data already copied into lastM / lastC)
+    void instanceChanged(InstanceCache& c, int i, InstanceBatching mode) {
+        unsigned since = frameId - c.changedAt[i];
+        bool recent = since >= 1 && since <= 2;  // changed in one of the 2 previous frames too
+        c.changedAt[i] = frameId;
+        InstState cur = (InstState)c.state[i];
+        InstState to;
+        switch (mode) {
+            case InstanceBatching::Static: to = InstStatic; break;
+            case InstanceBatching::Palette: to = eligible(c, i) ? InstMover : InstStatic; break;
+            case InstanceBatching::PerInstance: to = InstSingle; break;
+            default:
+                if (!c.staticOK) to = InstMover;
+                else if (cur == InstMover) to = InstMover;  // stays a mover (Single if no longer eligible)
+                else to = recent && eligible(c, i) ? InstMover : InstStatic;
+                if (cur == InstStatic && to == InstMover) c.paletteMoves++;
+        }
+        place(c, i, to);
+    }
+
+    // once per renderer frame: applies the instances that changed since the last frame
+    void updateInstances(InstancedMesh& im, const Material& m, InstanceCache& c) {
+        BufferGeometry& g = *im.geometry;
+        bool vcol = m.vertexColors && g.color;
+        if (c.matAttr != im.instanceMatrix.get() || c.colAttr != im.instanceColor.get() || c.geometryVersion != g.version ||
+            c.posVersion != g.position->version() || c.nrmVersion != (g.normal ? g.normal->version() : 0) ||
+            c.uvVersion != (g.uv ? g.uv->version() : 0) || c.gcolVersion != (g.color ? g.color->version() : 0) ||
+            c.indexVersion != (g.index ? g.index->version() : 0) || c.vertexColors != vcol || c.mode != (int)im.batching ||
+            c.capacity != im.capacity()) {
+            rebuildInstances(im, m, c);
+            return;
+        }
+        InstanceBatching mode = im.batching;
+        int n = std::min(im.count, c.capacity);
+        if (n != c.count) {
+            // instances leaving the count are hidden, entering ones are changes
+            for (int i = n; i < c.count; i++) place(c, i, InstHidden);
+            int was = c.count;
+            c.count = n;
+            const float* M = im.instanceMatrix->floats();
+            const float* C = im.instanceColor ? im.instanceColor->floats() : nullptr;
+            for (int i = was; i < n; i++) {
+                std::memcpy(&c.lastM[(size_t)i * 16], M + (size_t)i * 16, 64);
+                if (C) std::memcpy(&c.lastC[(size_t)i * 3], C + (size_t)i * 3, 12);
+                instanceChanged(c, i, mode);
+            }
+        }
+        uint32_t mv = im.instanceMatrix->version(), cv = im.instanceColor ? im.instanceColor->version() : 0;
+        if (mv != c.matrixVersion || cv != c.colorVersion) {
+            const float* M = im.instanceMatrix->floats();
+            const float* C = im.instanceColor ? im.instanceColor->floats() : nullptr;
+            auto apply = [&](int i) {
+                std::memcpy(&c.lastM[(size_t)i * 16], M + (size_t)i * 16, 64);
+                if (C) std::memcpy(&c.lastC[(size_t)i * 3], C + (size_t)i * 3, 12);
+                instanceChanged(c, i, mode);
+            };
+            if (!im.changed_.empty()) {
+                for (int i : im.changed_)
+                    if (i >= 0 && i < n) apply(i);
+            } else {
+                for (int i = 0; i < n; i++)
+                    if (std::memcmp(&c.lastM[(size_t)i * 16], M + (size_t)i * 16, 64) != 0 ||
+                        (C && std::memcmp(&c.lastC[(size_t)i * 3], C + (size_t)i * 3, 12) != 0))
+                        apply(i);
+            }
+            im.clearChanged_();
+            c.matrixVersion = mv;
+            c.colorVersion = cv;
+        }
+        // movers left alone go back to their static slots
+        if (mode == InstanceBatching::Auto && c.staticOK) {
+            for (size_t k = 0; k < c.movers.size();) {
+                int i = c.movers[k];
+                if (frameId - c.changedAt[i] > kInstanceQuietFrames) place(c, i, InstStatic);  // swaps the last mover into k
+                else k++;
+            }
+        }
+        unmapChunks(c);
+    }
+
     void drawInstanced(InstancedMesh& im, const Material& m, int start, int count, const Camera& cam) {
         BufferGeometry& g = *im.geometry;
-        int verts = g.position->count;
-        bool vcol = (m.vertexColors && g.color) || im.instanceColor;
-        bool batch = verts <= r->instanceBatchMaxVertices && (long)verts * im.count <= 65535 && count < 0;
-        if (batch) {
-            auto b = std::static_pointer_cast<InstanceBatch>(im.renderData_);
-            if (!b) {
-                b = std::make_shared<InstanceBatch>();
-                im.renderData_ = b;
-            }
-            uint32_t cv = im.instanceColor ? im.instanceColor->version() : 0;
-            if (b->matrixVersion != im.instanceMatrix->version() || b->colorVersion != cv || b->geometryVersion != g.version ||
-                b->posVersion != g.position->version() || b->count != im.count) {
-                buildInstanceBatch(im, *b);
-                b->matrixVersion = im.instanceMatrix->version();
-                b->colorVersion = cv;
-                b->geometryVersion = g.version;
-                b->posVersion = g.position->version();
-                b->count = im.count;
-            }
-            if (b->vertexCount == 0) return;
-            setMaterial(m, im.matrixWorld.determinant() < 0, b->hasColor, false, nullptr);
+        if (!g.position || im.count <= 0) return;
+        if (count >= 0 || start > 0) {  // geometry group of a multi-material mesh: per instance
+            drawInstanceSingles(im, m, start, count, nullptr, im.count);
+            return;
+        }
+        auto c = std::static_pointer_cast<InstanceCache>(im.renderData_);
+        if (!c) {
+            c = std::make_shared<InstanceCache>();
+            im.renderData_ = c;
+        }
+        if (c->frame != frameId || c->matrixVersion != im.instanceMatrix->version() ||
+            c->colorVersion != (im.instanceColor ? im.instanceColor->version() : 0) || c->count != std::min(im.count, im.capacity())) {
+            updateInstances(im, m, *c);
+            c->frame = frameId;
+        }
+        bool mirror = im.matrixWorld.determinant() < 0;
+        // static chunks
+        if (c->staticCount > 0) {
+            setMaterial(m, mirror, c->hasColor, false, nullptr);
             loadModelView(im.modelViewMatrix);
-            int stride = (3 + (b->hasNormal ? 3 : 0) + (b->hasUv ? 2 : 0) + (b->hasColor ? 4 : 0)) * 4;
-            bindArrayBuffer(b->vbo);
-            size_t off = 0;
-            glVertexPointer(3, GL_FLOAT, stride, (const void*)off);
-            off += 12;
-            enableArray(GL_VERTEX_ARRAY, arrVertex, true);
-            if (b->hasNormal) {
-                glNormalPointer(GL_FLOAT, stride, (const void*)off);
+            for (auto& ch : c->chunks) {
+                int slots = std::min(ch.slots, c->count - ch.first);
+                if (slots <= 0) break;
+                bindArrayBuffer(ch.vbo);
+                size_t off = 0;
+                glVertexPointer(3, GL_FLOAT, c->stride, (const void*)off);
                 off += 12;
-            }
-            enableArray(GL_NORMAL_ARRAY, arrNormal, b->hasNormal && (lighting == 1 || texGen0 == 1));
-            if (b->hasUv) {
-                for (int u = 0; u < 3; u++) {
-                    if (u < currentUnits) {
-                        glClientActiveTexture(GL_TEXTURE0 + u);
-                        glTexCoordPointer(2, GL_FLOAT, stride, (const void*)off);
-                    }
-                    enableTc(u, u < currentUnits);
+                enableArray(GL_VERTEX_ARRAY, arrVertex, true);
+                if (c->hasNormal) {
+                    glNormalPointer(GL_FLOAT, c->stride, (const void*)off);
+                    off += 12;
                 }
-                off += 8;
-            } else {
-                for (int u = 0; u < 3; u++) enableTc(u, false);
+                enableArray(GL_NORMAL_ARRAY, arrNormal, c->hasNormal && (lighting == 1 || texGen0 == 1));
+                if (c->hasUv) {
+                    for (int u = 0; u < 3; u++) {
+                        if (u < currentUnits) {
+                            glClientActiveTexture(GL_TEXTURE0 + u);
+                            glTexCoordPointer(2, GL_FLOAT, c->stride, (const void*)off);
+                        }
+                        enableTc(u, u < currentUnits);
+                    }
+                    off += 8;
+                } else {
+                    for (int u = 0; u < 3; u++) enableTc(u, false);
+                }
+                if (c->hasColor) {
+                    glColorPointer(4, GL_UNSIGNED_BYTE, c->stride, (const void*)off);
+                    curColor[0] = -1;
+                }
+                enableArray(GL_COLOR_ARRAY, arrColor, c->hasColor);
+                bindElementBuffer(ch.ibo);
+                glDrawElements(GL_TRIANGLES, slots * c->idxPer, GL_UNSIGNED_SHORT, nullptr);
+                countDraw(slots * c->idxPer, 0);
             }
-            if (b->hasColor) {
-                glColorPointer(4, GL_FLOAT, stride, (const void*)off);
-                curColor[0] = -1;
-            }
-            enableArray(GL_COLOR_ARRAY, arrColor, b->hasColor);
-            if (b->indexCount > 0) {
-                bindElementBuffer(b->ibo);
-                glDrawElements(GL_TRIANGLES, b->indexCount, GL_UNSIGNED_SHORT, nullptr);
-                countDraw(b->indexCount, 0);
+        }
+        if (!c->movers.empty()) {
+            if (RenderUtils::isSimilarityTransform(im.matrixWorld.elements) && !mirror) drawInstancePalette(im, m, *c, cam);
+            else drawInstanceSingles(im, m, 0, -1, c->movers.data(), (int)c->movers.size());
+        }
+        if (!c->singles.empty()) drawInstanceSingles(im, m, 0, -1, c->singles.data(), (int)c->singles.size());
+    }
+
+    void drawInstancePalette(InstancedMesh& im, const Material& m, InstanceCache& c, const Camera& cam) {
+        setMaterial(m, false, c.hasColor, false, nullptr, false, nullptr, pal.program);
+        float pm[16];
+        std::memcpy(pm, cam.projectionMatrix.elements, sizeof(pm));
+        gl3dsFixProjection(pm);
+        uniformRows(pal.uProj, pm, 4);
+        uniformRows(pal.uView, im.modelViewMatrix.elements, 3);
+        float tm[3][16], sel[4];
+        unitTransforms(tm, sel);
+        uniformRows(pal.uTm0, tm[0], 3);
+        uniformRows(pal.uTm1, tm[1], 2);
+        uniformRows(pal.uTm2, tm[2], 2);
+        if (pal.uSel >= 0) glUniform4fv(pal.uSel, 1, sel);
+        bindArrayBuffer(c.pvbo);
+        GLsizei stride = c.pStride;
+        glVertexAttribPointer((GLuint)pal.aPos, 4, GL_FLOAT, GL_FALSE, stride, (const void*)0);
+        glEnableVertexAttribArray((GLuint)pal.aPos);
+        if (pal.aNrm >= 0) {
+            glVertexAttribPointer((GLuint)pal.aNrm, 3, GL_FLOAT, GL_FALSE, stride, (const void*)16);
+            glEnableVertexAttribArray((GLuint)pal.aNrm);
+        }
+        if (pal.aUv >= 0) {
+            glVertexAttribPointer((GLuint)pal.aUv, 2, GL_FLOAT, GL_FALSE, stride, (const void*)28);
+            glEnableVertexAttribArray((GLuint)pal.aUv);
+        }
+        if (pal.aColor >= 0) {
+            if (c.pColor) {
+                glVertexAttribPointer((GLuint)pal.aColor, 4, GL_FLOAT, GL_FALSE, stride, (const void*)36);
+                glEnableVertexAttribArray((GLuint)pal.aColor);
             } else {
-                glDrawArrays(GL_TRIANGLES, 0, b->vertexCount);
-                countDraw(b->vertexCount, 0);
+                glDisableVertexAttribArray((GLuint)pal.aColor);
+                glVertexAttrib4f((GLuint)pal.aColor, 1, 1, 1, 1);
+            }
+        }
+        bindElementBuffer(c.pibo);
+        // per-instance culling against the frustum while packing the draws, unless the whole mesh
+        // is inside it (then the movers' registers are uploaded straight from moverData)
+        BufferGeometry& g = *im.geometry;
+        if (!g.boundingSphere) g.computeBoundingSphere();
+        const Sphere& gs = *g.boundingSphere;
+        const float* W = im.matrixWorld.elements;
+        float ws = std::sqrt(W[0] * W[0] + W[1] * W[1] + W[2] * W[2]);
+        bool cull = im.frustumCulled;
+        if (cull && im.boundingSphere) {
+            Sphere s = *im.boundingSphere;
+            s.applyMatrix4(im.matrixWorld);
+            bool inside = true;
+            for (int p = 0; p < 6 && inside; p++) inside = frustum.planes[p].distanceToPoint(s.center) >= s.radius;
+            cull = !inside;
+        }
+        int movers = (int)c.movers.size();
+        if (!cull) {
+            for (int k0 = 0; k0 < movers; k0 += kPaletteK) {
+                int n = std::min(kPaletteK, movers - k0);
+                glUniform4fv(pal.uInst, n * 4, &c.moverData[(size_t)k0 * 16]);
+                glDrawElements(GL_TRIANGLES, n * c.idxPer, GL_UNSIGNED_SHORT, nullptr);
+                countDraw(n * c.idxPer, 0);
             }
             return;
         }
-        // one draw per visible instance
+        if ((int)palScratch.size() < kPaletteK * 16) palScratch.resize(kPaletteK * 16);
+        float* sc = palScratch.data();
+        int n = 0;
+        for (int k = 0; k <= movers; k++) {
+            if (k < movers) {
+                const float* d = &c.moverData[(size_t)k * 16];
+                // instance space -> mesh space -> world
+                float cx = d[0] * gs.center.x + d[1] * gs.center.y + d[2] * gs.center.z + d[3];
+                float cy = d[4] * gs.center.x + d[5] * gs.center.y + d[6] * gs.center.z + d[7];
+                float cz = d[8] * gs.center.x + d[9] * gs.center.y + d[10] * gs.center.z + d[11];
+                Sphere s;
+                s.center.set(W[0] * cx + W[4] * cy + W[8] * cz + W[12], W[1] * cx + W[5] * cy + W[9] * cz + W[13],
+                             W[2] * cx + W[6] * cy + W[10] * cz + W[14]);
+                float is = std::sqrt(d[0] * d[0] + d[4] * d[4] + d[8] * d[8]);
+                s.radius = gs.radius * is * ws;
+                if (!frustum.intersectsSphere(s)) continue;
+                std::memcpy(sc + n * 16, d, 64);
+                n++;
+                if (n < kPaletteK) continue;
+            }
+            if (n == 0) break;
+            glUniform4fv(pal.uInst, n * 4, sc);
+            glDrawElements(GL_TRIANGLES, n * c.idxPer, GL_UNSIGNED_SHORT, nullptr);
+            countDraw(n * c.idxPer, 0);
+            n = 0;
+        }
+    }
+
+    // one fixed-function draw per listed instance (list null: instances 0..n-1)
+    void drawInstanceSingles(InstancedMesh& im, const Material& m, int start, int count, const int* list, int n) {
+        BufferGeometry& g = *im.geometry;
         if (!g.boundingSphere) g.computeBoundingSphere();
         Matrix4 inst, world, mv;
         float col[3] = {1, 1, 1};
         bool vcolArray = m.vertexColors && g.color;
-        for (int i = 0; i < im.count; i++) {
+        const Camera& cam = *camera;
+        for (int k = 0; k < n; k++) {
+            int i = list ? list[k] : k;
+            if (i >= im.count) continue;
             im.getMatrixAt(i, inst);
             world.multiplyMatrices(im.matrixWorld, inst);
             if (im.frustumCulled) {
@@ -2247,86 +2828,16 @@ struct Renderer::Impl {
                 if (!frustum.intersectsSphere(sp)) continue;
             }
             if (im.instanceColor) {
-                const float* c = im.instanceColor->floats() + i * 3;
-                col[0] = c[0];
-                col[1] = c[1];
-                col[2] = c[2];
+                const float* cc = im.instanceColor->floats() + i * 3;
+                col[0] = cc[0];
+                col[1] = cc[1];
+                col[2] = cc[2];
             }
             setMaterial(m, world.determinant() < 0, vcolArray, false, im.instanceColor && !vcolArray ? col : nullptr);
             if (!vcolArray && !im.instanceColor) setColor(1, 1, 1, 1);
-            if (perObjectLights && lighting == 1) selectLights(im);
             mv.multiplyMatrices(cam.matrixWorldInverse, world);
             loadModelView(mv);
             drawGeometry(g, start, count, nullptr, nullptr, vcolArray, currentUnits);
-        }
-        (void)vcol;
-    }
-
-    void buildInstanceBatch(InstancedMesh& im, InstanceBatch& b) {
-        BufferGeometry& g = *im.geometry;
-        int verts = g.position->count;
-        b.hasNormal = g.normal != nullptr;
-        b.hasUv = g.uv != nullptr;
-        b.hasColor = (g.color != nullptr) || im.instanceColor;
-        int floats = 3 + (b.hasNormal ? 3 : 0) + (b.hasUv ? 2 : 0) + (b.hasColor ? 4 : 0);
-        std::vector<float> data((size_t)verts * im.count * floats);
-        Matrix4 m;
-        Matrix3 nm;
-        size_t o = 0;
-        for (int i = 0; i < im.count; i++) {
-            im.getMatrixAt(i, m);
-            nm.getNormalMatrix(m);
-            const float* ic = im.instanceColor ? im.instanceColor->floats() + i * 3 : nullptr;
-            for (int v = 0; v < verts; v++) {
-                Vector3 p(g.position->getX(v), g.position->getY(v), g.position->getZ(v));
-                p.applyMatrix4(m);
-                data[o++] = p.x;
-                data[o++] = p.y;
-                data[o++] = p.z;
-                if (b.hasNormal) {
-                    Vector3 n(g.normal->getX(v), g.normal->getY(v), g.normal->getZ(v));
-                    n.applyMatrix3(nm).normalize();
-                    data[o++] = n.x;
-                    data[o++] = n.y;
-                    data[o++] = n.z;
-                }
-                if (b.hasUv) {
-                    data[o++] = g.uv->getX(v);
-                    data[o++] = g.uv->getY(v);
-                }
-                if (b.hasColor) {
-                    float cr = 1, cg = 1, cb = 1;
-                    if (g.color) {
-                        cr = g.color->getX(v);
-                        cg = g.color->getY(v);
-                        cb = g.color->getZ(v);
-                    }
-                    if (ic) {
-                        cr *= ic[0];
-                        cg *= ic[1];
-                        cb *= ic[2];
-                    }
-                    data[o++] = cr;
-                    data[o++] = cg;
-                    data[o++] = cb;
-                    data[o++] = 1;
-                }
-            }
-        }
-        if (!b.vbo) glGenBuffers(1, &b.vbo);
-        bindArrayBuffer(b.vbo);
-        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(data.size() * 4), data.data(), GL_STATIC_DRAW);
-        b.vertexCount = verts * im.count;
-        b.indexCount = 0;
-        if (g.index) {
-            int ic = g.index->count;
-            std::vector<uint16_t> idx((size_t)ic * im.count);
-            for (int i = 0; i < im.count; i++)
-                for (int k = 0; k < ic; k++) idx[(size_t)i * ic + k] = (uint16_t)(g.index->getIndex(k) + (uint32_t)(i * verts));
-            if (!b.ibo) glGenBuffers(1, &b.ibo);
-            bindElementBuffer(b.ibo);
-            glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(idx.size() * 2), idx.data(), GL_STATIC_DRAW);
-            b.indexCount = ic * im.count;
         }
     }
 
@@ -2969,28 +3480,8 @@ struct Renderer::Impl {
         a.setFromRotationMatrix(rot);
         float q[16] = {a.w, -a.z, a.y, a.x, a.z, a.w, -a.x, a.y, -a.y, a.x, a.w, a.z, -a.x, -a.y, -a.z, a.w};
         if (tbn.uQmv >= 0) glUniform4fv(tbn.uQmv, 4, q);
-        float tm[3][16];
-        for (int u = 0; u < 3; u++) {
-            Matrix4 id;
-            std::memcpy(tm[u], id.elements, sizeof(float) * 16);
-            Texture* t = unitTex[u];
-            if (t && t->hasTransform()) {
-                if (t->matrixAutoUpdate) t->updateMatrix();
-                const float* e = t->matrix.elements;
-                float m4[16] = {e[0], e[1], 0, 0, e[3], e[4], 0, 0, 0, 0, 1, 0, e[6], e[7], 0, 1};
-                std::memcpy(tm[u], m4, sizeof(m4));
-            }
-        }
-        float sel[4] = {1, 0, 0, 0};
-        if (unit0Env) {
-            std::memcpy(tm[0], unit0Matrix, sizeof(float) * 16);
-            sel[0] = 0;
-            sel[2] = 1;
-        } else if (unit0Shadow) {
-            std::memcpy(tm[0], unit0Matrix, sizeof(float) * 16);
-            sel[0] = 0;
-            sel[1] = 1;
-        }
+        float tm[3][16], sel[4];
+        unitTransforms(tm, sel);
         uniformRows(tbn.uTm0, tm[0], 3);
         uniformRows(tbn.uTm1, tm[1], 2);
         uniformRows(tbn.uTm2, tm[2], 2);

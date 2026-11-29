@@ -1,8 +1,8 @@
 // ThreeDS example: InstancedMesh, Points, Line / LineSegments / LineLoop, wireframe.
 //  - 900 static boxes in one InstancedMesh with per-instance colors: small geometries are
-//    pre-transformed once into one vertex buffer (one draw call, no per-frame CPU cost).
-//  - 24 spheres in an InstancedMesh animated every frame: larger geometry -> one draw per
-//    instance with per-instance frustum culling (no batch rebuild).
+//    pre-transformed once into one vertex buffer (static batch: one draw call, no per-frame CPU cost).
+//  - 24 spheres in an InstancedMesh animated every frame: they move every frame, so they are drawn
+//    with the matrix palette (instance matrices as vertex shader uniforms, 19 per draw call: 2 draws).
 //  - 2000-point spiral galaxy with vertex colors (Points, size attenuation), CPU expanded.
 //  - Axes (LineSegments with vertex colors), an orbit (LineLoop), a wireframe icosahedron.
 // Bottom screen: the scene from above (orthographic: point sizes are pixels there, like three.js,

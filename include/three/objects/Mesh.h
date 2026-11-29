@@ -79,10 +79,26 @@ protected:
                               int instanceId);
 };
 
-// Many copies of one geometry with per-instance matrices / colors. Rendering is CPU batched:
-// small geometries are pre-transformed into one vertex buffer (recomputed only when
-// instanceMatrix / instanceColor change), larger ones are drawn once per instance with frustum
-// culling. See README "InstancedMesh".
+// How the renderer draws an InstancedMesh (ThreeDS extension; the PICA has no hardware instancing).
+enum class InstanceBatching : uint8_t {
+    // Static batch for instances that keep still, matrix palette for the ones that move every frame,
+    // per-instance draws for what neither path can draw (see README "InstancedMesh").
+    Auto,
+    // Every instance pre-transformed on the CPU into shared vertex buffers (geometries up to
+    // Renderer::instanceBatchMaxVertices vertices; others draw per instance). Changed instances
+    // are re-transformed.
+    Static,
+    // Matrix palette: instance matrices / colors as vertex shader uniforms, up to 19 instances per
+    // draw call. Instances with a non-uniform scale or a mirroring matrix use the other paths.
+    Palette,
+    // One draw call per instance (frustum culled per instance).
+    PerInstance,
+};
+
+// Many copies of one geometry with per-instance matrices / colors. See InstanceBatching and
+// README "InstancedMesh" for how it is drawn. setMatrixAt / setColorAt record which instances
+// changed, so the renderer only updates those (after instanceMatrix / instanceColor needsUpdate,
+// as three.js); data written straight into the arrays is found by comparison instead.
 class InstancedMesh : public Mesh {
 public:
     InstancedMesh(const Ptr<BufferGeometry>& g, const Ptr<Material>& m, int count);
@@ -92,16 +108,44 @@ public:
     Ptr<BufferAttribute> instanceMatrix;  // itemSize 16 (column-major matrices)
     Ptr<BufferAttribute> instanceColor;   // itemSize 3, created by setColorAt
     int count;
+    InstanceBatching batching = InstanceBatching::Auto;
     std::optional<Box3> boundingBox;
     std::optional<Sphere> boundingSphere;
     uint32_t boundsVersion_ = 0xFFFFFFFFu;  // instanceMatrix version of boundingSphere (renderer culling)
 
     void getMatrixAt(int index, Matrix4& m) const { m.fromArray(instanceMatrix->floats(), index * 16); }
-    void setMatrixAt(int index, const Matrix4& m) { m.toArray(instanceMatrix->floats(), index * 16); }
+    void setMatrixAt(int index, const Matrix4& m) {
+        m.toArray(instanceMatrix->floats(), index * 16);
+        markChanged_(index);
+    }
     void getColorAt(int index, Color& c) const { c.fromArray(instanceColor->floats(), index * 3); }
     void setColorAt(int index, const Color& c);
+    // ThreeDS extension: number of instances the arrays hold (count may be lower).
+    int capacity() const { return instanceMatrix->count; }
+    // ThreeDS extension: reallocates instanceMatrix / instanceColor for `capacity` instances, keeping
+    // the first min(old, new) (count is clamped). New attributes: the renderer rebuilds its caches.
+    void resize(int capacity);
+
+    // Instances changed by setMatrixAt / setColorAt since the renderer last read them (renderer-managed).
+    std::vector<int> changed_;
+    std::vector<uint8_t> changedMark_;
+    void markChanged_(int index) {
+        if ((size_t)index >= changedMark_.size()) changedMark_.resize((size_t)instanceMatrix->count, 0);
+        if ((size_t)index < changedMark_.size() && !changedMark_[index]) {
+            changedMark_[index] = 1;
+            changed_.push_back(index);
+        }
+    }
+    void clearChanged_() {
+        for (int i : changed_)
+            if ((size_t)i < changedMark_.size()) changedMark_[i] = 0;
+        changed_.clear();
+    }
     void computeBoundingBox();
     void computeBoundingSphere();
+    // Renderer culling (Frustum::intersectsObject, when instanceMatrix changed): boundingSphere = the
+    // sphere around the box of the instance spheres (looser than computeBoundingSphere, cheaper).
+    void computeCullingSphere_();
     void raycast(const Raycaster& raycaster, std::vector<Intersection>& intersects) override;
     Ptr<Object3D> clone(bool recursive = true) const override;
     void dispose() {}

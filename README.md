@@ -38,11 +38,12 @@ int main() {
 3. [Bảng ánh xạ three.js → ThreeDS](#bảng-ánh-xạ-threejs--threeds)
 4. [Khác biệt với three.js khi viết bằng C++](#khác-biệt-với-threejs-khi-viết-bằng-c)
 5. [Những gì đã có](#những-gì-đã-có)
-6. [Giới hạn của PICA](#giới-hạn-của-pica)
-7. [Ví dụ](#ví-dụ)
-8. [Kiểm thử](#kiểm-thử)
-9. [Hiệu năng](#hiệu-năng)
-10. [Việc còn lại](#việc-còn-lại)
+6. [InstancedMesh: gộp lệnh vẽ](#instancedmesh-gộp-lệnh-vẽ)
+7. [Giới hạn của PICA](#giới-hạn-của-pica)
+8. [Ví dụ](#ví-dụ)
+9. [Kiểm thử](#kiểm-thử)
+10. [Hiệu năng](#hiệu-năng)
+11. [Việc còn lại](#việc-còn-lại)
 
 ## Cài đặt và build
 
@@ -238,9 +239,8 @@ ETC1 + mipmap) và `.pkm` (ETC1). Kích thước không phải lũy thừa 2 đ�
 **Render target**: `RenderTarget` (FBO của Opengl3DS, depth 24 / depth+stencil), `texture` dùng làm
 `map` của bất kỳ vật liệu nào; `renderer.setRenderTarget()`.
 
-**Đối tượng**: `Mesh` (đa vật liệu theo group), `InstancedMesh` (gộp trên CPU: hình nhỏ được biến
-đổi sẵn vào một vertex buffer — chỉ tính lại khi `instanceMatrix` / `instanceColor` đổi, một lệnh vẽ;
-hình lớn vẽ từng instance có frustum culling; `setMatrixAt`, `setColorAt`), `SkinnedMesh` + `Skeleton`
+**Đối tượng**: `Mesh` (đa vật liệu theo group), `InstancedMesh` (static batch + matrix palette, xem
+[InstancedMesh](#instancedmesh-gộp-lệnh-vẽ); `setMatrixAt`, `setColorAt`, `resize`, `batching`), `SkinnedMesh` + `Skeleton`
 + `Bone` (skinning trên CPU), `Points`, `Line` / `LineSegments` / `LineLoop` (mở rộng thành quad
 trên CPU vì PICA không có điểm / đường), `Sprite`, `Group`.
 
@@ -330,6 +330,61 @@ color management (`outputColorSpace` chỉ để tương thích).
 VignetteShader), `BloomPass` (lọc vùng sáng ở 1/4 kích thước, blur tách 3 điểm, cộng lại), `Pass` /
 `FullScreenQuad` để tự viết pass bằng `ShaderMaterial` + combiner.
 
+## InstancedMesh: gộp lệnh vẽ
+
+PICA200 không có instancing phần cứng, và mỗi lệnh vẽ tốn CPU: trong Citra khoảng **85 µs** cho một
+mesh có chiếu sáng (60 µs không chiếu sáng) — 200 khối lập phương riêng lẻ đã mất 17 ms mỗi frame.
+`InstancedMesh` (API three.js: `count`, `instanceMatrix`, `instanceColor`, `setMatrixAt`,
+`setColorAt`) vẽ nhiều bản sao của một geometry + vật liệu bằng vài lệnh vẽ, theo hai kỹ thuật:
+
+- **Static batch** (gộp trên CPU): mỗi instance có một "ô" trong vertex buffer dùng chung (tối đa
+  65535 đỉnh mỗi khối, nhiều khối nếu cần), đỉnh đã được biến đổi sẵn (vị trí, pháp tuyến qua ma trận
+  phụ hợp — đúng cả với scale không đều và ma trận lật, khi đó thứ tự đỉnh tam giác được đảo), màu
+  instance nằm trong màu đỉnh. Vẽ bằng đường fixed-function như Mesh thường: một lệnh vẽ cho cả khối.
+  Instance đứng yên **không tốn gì** mỗi frame; instance đổi chỉ được biến đổi lại ô của nó.
+  Chỉ cho geometry ≤ `renderer.instanceBatchMaxVertices` đỉnh (mặc định 128: hộp, mặt phẳng...).
+- **Matrix palette** (shader `lit_inst`): vertex buffer chứa geometry lặp lại 19 lần, `position.w` là
+  số thứ tự bản sao; ma trận (3 hàng) + màu của 19 instance được nạp làm uniform của vertex shader
+  trước mỗi lệnh vẽ (19 × 4 = 76 trong 96 thanh ghi float). Shader xuất đúng những gì shader
+  fixed-function của Opengl3DS xuất (quaternion pháp tuyến, vector nhìn, texcoord cho map / env map /
+  shadow) nên **PICA fragment lighting, fog, combiner giữ nguyên** như đường không gộp. Chi phí CPU
+  không phụ thuộc số đỉnh của geometry; chỉ dùng cho ma trận là phép quay + scale đều (pháp tuyến
+  biến đổi bằng chính ma trận), không lật.
+
+`InstancedMesh::batching` (mở rộng của ThreeDS):
+
+| Chế độ | Cách vẽ |
+|---|---|
+| `Auto` (mặc định) | instance nằm trong static batch; instance đổi ở hai frame liên tiếp chuyển sang palette ("mover"); mover đứng yên 30 frame quay lại ô của nó. Geometry lớn: palette cho mọi instance hợp lệ. Instance không dùng được palette (scale không đều, lật) với geometry lớn: một lệnh vẽ mỗi instance. |
+| `Static` | mọi instance trong static batch (geometry lớn: từng instance) |
+| `Palette` | mọi instance hợp lệ dùng palette, còn lại static batch / từng instance |
+| `PerInstance` | một lệnh vẽ mỗi instance (có frustum culling từng instance) |
+
+- `setMatrixAt` / `setColorAt` ghi lại instance nào đã đổi: renderer chỉ cập nhật những instance đó
+  (sau `instanceMatrix->needsUpdate = true`, như three.js). Ghi thẳng vào mảng thì renderer so sánh với
+  bản sao của nó để tìm instance đổi (đừng trộn hai cách trong cùng một frame).
+- `resize(capacity)` đổi số instance tối đa (giữ dữ liệu cũ; `count` ≤ capacity).
+- Culling: cả InstancedMesh theo hình cầu bao (tính lại khi `instanceMatrix` đổi — hình cầu quanh hộp
+  bao các instance); palette còn culling từng instance khi mesh không nằm trọn trong frustum.
+- Màu instance (và màu đỉnh) nhân với màu diffuse **trước** khi kết quả chiếu sáng bị kẹp về 1, như
+  three.js: renderer chạy chiếu sáng với vật liệu chia cho 2 hoặc 4 (theo tổng cường độ đèn) rồi nhân
+  lại trong combiner. Nhờ vậy một InstancedMesh màu trắng + màu instance cho đúng ảnh của các Mesh có
+  vật liệu màu đó (sai khác ≤ 3/255 trong Citra).
+- Bóng đổ (shadow map) của InstancedMesh vẫn vẽ từng instance trong lượt shadow.
+
+Đo trong Citra (`examples/instancing_bench`, Old 3DS, thời gian CPU của `render()`, không tính chờ
+vsync; Citra đếm lệnh nên chỉ để so sánh tương đối):
+
+| Cảnh | Mesh riêng lẻ | Static | Palette | Auto |
+|---|---|---|---|---|
+| 200 khối, đứng yên | 16.9 ms (200 lệnh vẽ) | 0.17 ms (1) | 1.0 ms (11) | **0.17 ms (1)** |
+| 200 khối, xoay mỗi frame | 17.6 ms | 2.5 ms (1) | 1.5 ms (11) | **1.5 ms (11)** |
+| 1000 khối, đứng yên | 84.7 ms (1000) | 0.17 ms (1) | 4.5 ms (53) | **0.17 ms (1)** |
+| 1000 khối, xoay mỗi frame | 88.1 ms | 11.9 ms (1) | 7.1 ms (53) | **6.8 ms (53)** |
+
+Biến đổi lại một khối 24 đỉnh trên CPU tốn ~12 µs (đọc / ghi bộ nhớ, VFP), một instance palette ~2 µs
++ phần của lệnh vẽ (~70 µs mỗi 19 instance) — nên vật đứng yên ở static batch, vật chuyển động ở palette.
+
 ## Giới hạn của PICA
 
 - **Shadow map của PICA chưa kiểm tra được trong Citra** (xem trên); một shadow map mỗi lần vẽ, không
@@ -375,7 +430,7 @@ Mỗi thư mục trong `examples/` build ra một `.3dsx`; ảnh chụp từ Cit
 | `gltf_skinning` | Fox.glb (Khronos, 24 khớp, 3 clip Survey / Walk / Run, cross-fade bằng A hoặc tự động) và tentacle.glb (“Sway”); màn dưới: trọng số clip, thời gian. | `screenshots/gltf_skinning.png` |
 | `picking` | Raycaster + màn cảm ứng: chạm màn dưới để chọn vật (phát sáng, nhãn, mũi tên theo pháp tuyến); không chạm thì có "ngón tay demo". | `screenshots/picking.png` |
 | `stereo` | StereoCamera + thanh trượt 3D: vật trước mặt phẳng hội tụ nổi ra, vật sau lùi vào. | `screenshots/stereo.png` (Citra side-by-side) |
-| `instancing_points` | 900 hộp InstancedMesh tĩnh (một lệnh vẽ) + 24 cầu động (vẽ từng instance), 2000 điểm thiên hà màu theo đỉnh, trục LineSegments, quỹ đạo LineLoop, wireframe. | `screenshots/instancing_points.png` |
+| `instancing_points` | 900 hộp InstancedMesh tĩnh (static batch, một lệnh vẽ) + 24 cầu động (matrix palette, 2 lệnh vẽ), 2000 điểm thiên hà màu theo đỉnh, trục LineSegments, quỹ đạo LineLoop, wireframe. | `screenshots/instancing_points.png` |
 | `toon_shader` | MeshToonMaterial (gradient 3 tông / mặc định), ShaderMaterial picasso (sóng + combiner), MeshNormalMaterial, Phong để so sánh. | `screenshots/toon_shader.png` |
 | `glsl_shader` | ShaderMaterial GLSL (prefix three.js) + RawShaderMaterial (`rim.raw.*`): mặt biển (sóng trong vertex shader, texture + màu theo độ cao) và cầu rim light bake sẵn lúc build; hộp xoắn dùng cùng shader thêm `#define TWIST 2.5` lúc chạy → biên dịch tại chỗ; log debug in `programs baked 2, compiled at run time 1`. | `screenshots/glsl_shader.png` |
 | `many_lights` | 16 đèn điểm trên lưới ô: mỗi ô dùng 8 đèn gần nhất. | `screenshots/many_lights.png` |
@@ -386,20 +441,23 @@ Mỗi thư mục trong `examples/` build ra một `.3dsx`; ảnh chụp từ Cit
 | `lines_points` | Hộp `EdgesGeometry` nét đứt, xoắn ốc nét đứt màu theo đỉnh, LineLoop dày, điểm phát sáng có `sizeAttenuation`; màn dưới (trực giao) điểm kích thước pixel, hình vuông và sóng nét đứt. | `screenshots/lines_points.png` |
 | `morph_lod` | Cầu 2 morph target ("spikes", "squash") chạy bằng AnimationMixer, hàng LOD đổi mức theo khoảng cách camera; màn dưới: 3 con cáo `SkeletonUtils::clone` mỗi con một clip. | `screenshots/morph_lod.png` |
 | `postprocessing` | EffectComposer: RenderPass → BloomPass → VignettePass → OutputPass (ACES); màn dưới: trái không / phải có tone mapping trực tiếp. | `screenshots/postprocessing.png` |
+| `instancing_bench` | Đo hiệu năng: 200 / 1000 khối lập phương vẽ bằng Mesh riêng lẻ hoặc InstancedMesh (Static / Palette / Auto), đứng yên hoặc xoay mỗi frame; tự chạy qua mọi trường hợp và ghi dòng `BENCH ...` (thời gian CPU của `render()`). `-DBENCH_SHOT=<n>` giữ một trường hợp (so sánh ảnh), `-DBENCH_SPHERE` dùng hình cầu. | `screenshots/instancing_bench.png` |
 
 Tài nguyên mẫu: `assets/textures` (sinh bằng `tools/mkassets.cpp` + `tex3ds`, không dùng ảnh của
 bên thứ ba), `assets/models` (xem `assets/models/CREDITS.md`: Fox — CC0 / CC BY 4.0).
 
 ## Kiểm thử
 
-- `make tests`: 50 test trên máy tính (toán học, scene graph và dirty flag, bộ sinh hình học so với
+- `make tests`: 56 test trên máy tính (toán học, scene graph và dirty flag, bộ sinh hình học so với
   số đỉnh / index của three.js, camera và StereoCamera, BufferAttribute, JSON, giải mã PNG, glTF
   nhúng base64, tải Fox.glb + skinning + raycast, tentacle.glb, nội suy / vòng lặp / sự kiện /
   cross-fade / additive / cubic spline của AnimationMixer, skinning CPU, Raycaster cho mọi loại
   đối tượng; v2: cube từ equirect, khung tiếp tuyến / `computeTangents` / dấu quaternion, bump →
   normal, ma trận bóng đèn hướng / spot / phẳng, prefix + chunk của ShaderLib, khoảng cách đường +
   EdgesGeometry, morph target (CPU, glTF, animation), LOD, `SkeletonUtils::clone`, độ khớp của đường
-  cong tone mapping).
+  cong tone mapping); InstancedMesh: ghi nhận instance đổi, `resize`, hình cầu culling, kiểm tra
+  phép đồng dạng, đỉnh / pháp tuyến / màu của static batch so với Matrix4 / Matrix3, thứ tự đỉnh khi lật,
+  thanh ghi palette.
 - Giả lập: `tools/shot.sh <ví-dụ> [giây]` chạy `examples/<ví-dụ>/<ví-dụ>.3dsx` trong Citra bản
   portable (đường dẫn `citra.exe` trong `tools/local.env`, renderer Vulkan) và lưu
   `screenshots/<ví-dụ>.png` + log; `tools/crop.ps1` phóng to một vùng ảnh.
@@ -439,6 +497,8 @@ bên thứ ba), `assets/models` (xem `assets/models/CREDITS.md`: Fox — CC0 / C
 - Normal map cho SkinnedMesh (skin cả tangent), phản xạ theo pixel trong giới hạn của PICA.
 - Color management (sRGB ↔ linear) — đường cong mã hóa sRGB không xấp xỉ tốt bằng 2 tầng combiner.
 - Skinning bằng vertex shader cho mô hình ít xương (tùy chọn).
+- InstancedMesh: biến thể palette không có màu instance (3 thanh ghi → 25 instance mỗi lệnh vẽ), gộp
+  cả lượt vẽ shadow map, giảm chi phí cố định của một lệnh vẽ trong Opengl3DS / citro3d (~57 µs).
 - Kiểm tra và đo trên máy 3DS thật.
 
 ## Giấy phép
