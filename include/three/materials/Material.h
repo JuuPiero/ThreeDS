@@ -340,6 +340,7 @@ struct CombinerStage {
     Color constant{1, 1, 1};
     float constantAlpha = 1;
     float scale = 1, scaleAlpha = 1;  // 1, 2 or 4
+    bool writeBuffer = false;          // result also stored in the combiner buffer (PreviousBuffer, 2 stages later)
 
     static CombinerStage modulate(Source a, Source b) {
         CombinerStage s;

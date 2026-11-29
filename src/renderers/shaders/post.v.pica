@@ -1,0 +1,36 @@
+; ThreeDS post: vertex shader of the EffectComposer's full-screen passes (ShaderMaterial with
+; combiners). Texture coordinates of the three units = uv * uvTransform[u].zw + uvTransform[u].xy
+; (the same render-target texture sampled at offsets = multi-tap blurs, or different textures).
+
+.fvec projectionMatrix[4], modelViewMatrix[4], uvTransform[3]
+
+.constf myconst(0.0, 1.0, 0.0, 0.0)
+.alias  ones  myconst.yyyy
+
+.out outpos position
+.out outclr color
+.out outtc0 texcoord0
+.out outtc1 texcoord1
+.out outtc2 texcoord2
+
+.in position v0
+.in uv v1
+
+.proc main
+	dp4 r0.x, modelViewMatrix[0], position
+	dp4 r0.y, modelViewMatrix[1], position
+	dp4 r0.z, modelViewMatrix[2], position
+	dp4 r0.w, modelViewMatrix[3], position
+	dp4 outpos.x, projectionMatrix[0], r0
+	dp4 outpos.y, projectionMatrix[1], r0
+	dp4 outpos.z, projectionMatrix[2], r0
+	dp4 outpos.w, projectionMatrix[3], r0
+	mov outclr, ones
+	mul r1, uvTransform[0].zwzw, uv.xyxy
+	add outtc0, uvTransform[0].xyxy, r1
+	mul r1, uvTransform[1].zwzw, uv.xyxy
+	add outtc1, uvTransform[1].xyxy, r1
+	mul r1, uvTransform[2].zwzw, uv.xyxy
+	add outtc2, uvTransform[2].xyxy, r1
+	end
+.end

@@ -35,4 +35,5 @@
 #include "three/materials/ShaderLib.h"
 #include "three/objects/LOD.h"
 #include "three/extras/SkeletonUtils.h"
+#include "three/postprocessing/EffectComposer.h"
 #include "three/extras/RenderUtils.h"

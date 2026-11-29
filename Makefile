@@ -21,7 +21,7 @@ OPENGL3DS ?= $(abspath $(CURDIR)/../Opengl3DS)
 TARGET   := threeds
 BUILD    := build
 SOURCES  := src/math src/core src/objects src/cameras src/lights src/materials src/geometries src/textures \
-            src/loaders src/animation src/renderers src/scenes src/extras src/renderers/shaders
+            src/loaders src/animation src/renderers src/scenes src/extras src/renderers/shaders src/postprocessing
 INCLUDES := include
 
 ARCH     := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft

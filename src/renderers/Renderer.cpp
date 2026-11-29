@@ -1404,6 +1404,8 @@ struct Renderer::Impl {
             setCubeEnabled(false);
             setTexGen0(0);
         }
+        // tone mapping (screen output only, like three.js)
+        if (r->toneMapping != NoToneMapping && !r->renderTarget_ && m.toneMapped) addToneMapStages(p);
         if (p.overflow && !overflowWarned) {
             overflowWarned = true;
             std::printf("ThreeDS: material '%s' needs more than 6 combiner stages: last stages dropped\n", m.name.c_str());
@@ -1427,6 +1429,59 @@ struct Renderer::Impl {
         if (bumpState == u) return;
         bumpState = u;
         glLightingBumpMap3DS(u >= 0 ? GL_NORMAL_MAP : GL_NONE, u >= 0 ? u : 0, GL_FALSE);
+    }
+
+    // Tone-mapping curve f(y) ~ a y + b y^2 on the combiners (RenderUtils::toneMapCoefficients):
+    // the result of the last stage goes into the combiner buffer, stage A computes
+    // t = (a + b y) / 4 (MULTIPLY_ADD on y or 1 - y, constant rgb + alpha as the two terms) and
+    // stage B = t * y * 4. Linear tone mapping is one stage (y * exposure).
+    int tmKey = -1;
+    float tmA = 1, tmB = 0, tmExposure = -1;
+    void addToneMapStages(TevProg& p) {
+        if (tmKey != (int)r->toneMapping || tmExposure != r->toneMappingExposure) {
+            RenderUtils::toneMapCoefficients(r->toneMapping, r->toneMappingExposure, 1.0f, tmA, tmB);
+            if (r->toneMapping == LinearToneMapping) {
+                tmA = r->toneMappingExposure;
+                tmB = 0;
+            }
+            tmKey = (int)r->toneMapping;
+            tmExposure = r->toneMappingExposure;
+        }
+        if (tmB == 0) {
+            if (p.free() < 1) { p.overflow = true; return; }
+            Stage& s = p.add();
+            s.src[0] = GL_PREVIOUS;
+            s.src[1] = GL_CONSTANT;
+            s.func = GL_MODULATE;
+            float k = tmA <= 1 ? tmA : (tmA <= 2 ? tmA / 2 : tmA / 4);
+            s.color[0] = s.color[1] = s.color[2] = sat(k);
+            s.scale = tmA <= 1 ? 1 : (tmA <= 2 ? 2 : 4);
+            return;
+        }
+        if (p.free() < 2) { p.overflow = true; return; }
+        p.st[p.count - 1].bufRgb = GL_TRUE;
+        Stage& a = p.add();
+        a.src[1] = GL_CONSTANT;
+        a.src[2] = GL_CONSTANT;
+        a.op[2] = GL_SRC_ALPHA;
+        a.func = GL_MULTIPLY_ADD_3DS;
+        if (tmB < 0) {
+            // t = (a + b) / 4 + (-b / 4) (1 - y)
+            a.src[0] = GL_PREVIOUS;
+            a.op[0] = GL_ONE_MINUS_SRC_COLOR;
+            a.color[0] = a.color[1] = a.color[2] = sat(-tmB / 4);
+            a.color[3] = sat((tmA + tmB) / 4);
+        } else {
+            // t = a / 4 + (b / 4) y
+            a.src[0] = GL_PREVIOUS;
+            a.color[0] = a.color[1] = a.color[2] = sat(tmB / 4);
+            a.color[3] = sat(tmA / 4);
+        }
+        Stage& b = p.add();
+        b.src[0] = GL_PREVIOUS;
+        b.src[1] = GL_PREVIOUS_BUFFER_3DS;
+        b.func = GL_MODULATE;
+        b.scale = 4;
     }
 
     // material.envMap (or scene.environment for MeshStandard / MeshPhysical); `rot` = its rotation
@@ -2493,6 +2548,7 @@ struct Renderer::Impl {
                 s.color[3] = c.constantAlpha;
                 s.scale = c.scale;
                 s.scaleA = c.scaleAlpha;
+                s.bufRgb = s.bufA = c.writeBuffer ? GL_TRUE : GL_FALSE;
             }
         }
         applyTev(p);

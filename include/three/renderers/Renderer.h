@@ -49,6 +49,18 @@ public:
     // vertex buffer (rebuilt only when instance data change); larger ones draw per instance.
     int instanceBatchMaxVertices = 128;
 
+    // Tone mapping (three.js renderer.toneMapping / toneMappingExposure): applied to built-in materials
+    // with toneMapped = true when drawing to a screen (not into render targets, like three.js), as
+    // two combiner stages evaluating a quadratic fit of the curve over [0, 1] (the combiners clamp
+    // to 1 before: highlights above 1 are not compressed). Linear = exact exposure scale. Skipped
+    // when a material has fewer than 2 free stages. AgX uses the ACES curve. See EffectComposer's
+    // OutputPass for post-processing chains.
+    ToneMapping toneMapping = NoToneMapping;
+    float toneMappingExposure = 1;
+    // Kept for API compatibility: ThreeDS has no color management (colors go to the screen as
+    // given, like three.js with ColorManagement.enabled = false), so no conversion is made.
+    ColorSpace outputColorSpace = SRGBColorSpace;
+
     // Shadows (three.js renderer.shadowMap). Default type: PICA shadow maps (depth textures rendered
     // from DirectionalLight / SpotLight shadow cameras once per frame, compared on texture unit 0;
     // one shadow light per receiving object, chosen in light order). PlanarShadowMap (ThreeDS

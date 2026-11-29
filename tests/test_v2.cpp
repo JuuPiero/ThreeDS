@@ -1,6 +1,7 @@
 // ThreeDS v2 features: cube textures, tangents, bump -> normal maps, shadow matrices, shader
 // chunks, line distances, morph targets, LOD, SkeletonUtils.
 #include "test.h"
+#include <three/constants.h>
 #include <three/textures/Texture.h>
 
 using namespace three;
@@ -332,4 +333,27 @@ TEST(line_distances_and_edges) {
     CHECK_EQ(e->position->count, 24);
     auto e2 = EdgesGeometry::create(*SphereGeometry::create(1, 8, 6), 60);
     CHECK(e2->position->count < WireframeGeometry::create(*SphereGeometry::create(1, 8, 6))->position->count);
+}
+
+TEST(tone_mapping_fit) {
+    // the quadratic fits stay close to three.js's curves over [0, 1] and fit the combiner ranges
+    int curves[] = {ReinhardToneMapping, ACESFilmicToneMapping, CineonToneMapping, NeutralToneMapping};
+    for (int tm : curves) {
+        for (float exposure : {0.6f, 1.0f, 1.5f}) {
+            float a, b;
+            RenderUtils::toneMapCoefficients(tm, exposure, 1, a, b);
+            float worst = 0;
+            for (int i = 0; i <= 20; i++) {
+                float y = i / 20.0f;
+                float fit = std::fmin(1.0f, std::fmax(0.0f, a * y + b * y * y));
+                worst = std::fmax(worst, std::fabs(fit - RenderUtils::toneMap(tm, y, exposure)));
+            }
+            CHECK(worst < 0.09f);
+            CHECK(a > 0 && a <= 4);                // a / 4 fits a combiner constant
+            CHECK(a + b >= -0.01f);                // t = (a + b y) / 4 stays >= 0 on [0, 1]
+        }
+    }
+    CHECK_NEAR(RenderUtils::toneMap(ReinhardToneMapping, 1, 1), 0.5f, 1e-6);
+    CHECK_NEAR(RenderUtils::toneMap(LinearToneMapping, 0.5f, 1.5f), 0.75f, 1e-6);
+    CHECK(RenderUtils::toneMap(ACESFilmicToneMapping, 1, 1) > 0.7f && RenderUtils::toneMap(ACESFilmicToneMapping, 1, 1) < 0.9f);
 }
