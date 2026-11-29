@@ -83,7 +83,8 @@ public:
     void render(const Ptr<Scene>& scene, const Ptr<Camera>& camera) { render(*scene, *camera); }
     // Stereoscopic 3D on the top screen: updates `stereo` from `camera` (eyeSep scaled by the
     // 3D slider) and renders the left / right eyes. With the slider at 0 one image is drawn.
-    void renderStereo(Scene& scene, PerspectiveCamera& camera, StereoCamera& stereo, float eyeSepAtFullSlider = 0.064f);
+    void renderStereo(Scene& scene, PerspectiveCamera& camera, StereoCamera& stereo, float eyeSepAtFullSlider = 0.064f,
+                      float sliderOverride = -1);  // sliderOverride >= 0 replaces the 3D slider
     float get3DSlider() const;
 
     void setRenderTarget(RenderTarget* target);

@@ -452,7 +452,11 @@ bool Frustum::intersectsObject(Object3D& object) {
     Sphere s;
     if (object.type == ObjectType::InstancedMesh) {
         InstancedMesh& im = static_cast<InstancedMesh&>(object);
-        if (!im.boundingSphere) im.computeBoundingSphere();
+        // recomputed when the instances moved (three.js leaves this to the user)
+        if (!im.boundingSphere || im.boundsVersion_ != im.instanceMatrix->version()) {
+            im.computeBoundingSphere();
+            im.boundsVersion_ = im.instanceMatrix->version();
+        }
         s = *im.boundingSphere;
     } else if (object.type == ObjectType::SkinnedMesh) {
         SkinnedMesh& sm = static_cast<SkinnedMesh&>(object);

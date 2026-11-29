@@ -78,6 +78,7 @@ public:
     int count;
     std::optional<Box3> boundingBox;
     std::optional<Sphere> boundingSphere;
+    uint32_t boundsVersion_ = 0xFFFFFFFFu;  // instanceMatrix version of boundingSphere (renderer culling)
 
     void getMatrixAt(int index, Matrix4& m) const { m.fromArray(instanceMatrix->floats(), index * 16); }
     void setMatrixAt(int index, const Matrix4& m) { m.toArray(instanceMatrix->floats(), index * 16); }

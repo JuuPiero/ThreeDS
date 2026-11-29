@@ -2320,8 +2320,8 @@ void Renderer::render(Scene& scene, Camera& camera) {
     I.setDepthMask(true);
 }
 
-void Renderer::renderStereo(Scene& scene, PerspectiveCamera& camera, StereoCamera& stereo, float eyeSepAtFullSlider) {
-    float slider = get3DSlider();
+void Renderer::renderStereo(Scene& scene, PerspectiveCamera& camera, StereoCamera& stereo, float eyeSepAtFullSlider, float sliderOverride) {
+    float slider = sliderOverride >= 0 ? sliderOverride : get3DSlider();
     if (screen_ != Screen::Top) setScreen(Screen::Top);
     if (!camera.parent) camera.updateMatrixWorld();
     if (slider <= 0.0f) {
