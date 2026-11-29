@@ -611,11 +611,7 @@ struct Renderer::Impl {
                 glCompressedTexImage2D(GL_TEXTURE_2D, (GLint)l, fmt, w, h, 0, (GLsizei)t.nativeLevels[l].size(), t.nativeLevels[l].data());
             }
             mips = t.nativeLevels.size() > 1;
-            if (!t.keepImage) {
-                std::vector<std::vector<uint8_t>>().swap(t.nativeLevels);
-                t.nativeLevels.push_back({});  // keeps "native" (size known) without the data
-                t.nativeLevels.clear();
-            }
+            if (!t.keepImage) std::vector<std::vector<uint8_t>>().swap(t.nativeLevels);
         } else {
             Image* img = &t.image;
             Image work;
