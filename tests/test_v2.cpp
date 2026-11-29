@@ -258,3 +258,49 @@ TEST(light_shadow_clone) {
     CHECK_EQ((int)c->shadow->mapSize.x, 256);
     CHECK(PointLight::create()->shadow == nullptr);
 }
+
+#include <three/materials/ShaderLib.h>
+
+TEST(shaderlib_prefix_and_chunks) {
+    std::string vs, fs, err;
+    bool ok = ShaderLib::buildSources(false, "", {{"FOO", "2.0"}}, "#include <common>\nvoid main() {\n#include <begin_vertex>\n#include <project_vertex>\n}\n",
+                                      "void main() { gl_FragColor = vec4(1.0); }\n", vs, fs, &err);
+    CHECK(ok);
+    CHECK(vs.find("uniform mat4 modelViewMatrix;") != std::string::npos);
+    CHECK(vs.find("attribute vec3 position;") != std::string::npos);
+    CHECK(vs.find("#define FOO 2.0") == 0);
+    CHECK(vs.find("#define PI 3.141592653589793") != std::string::npos);
+    CHECK(vs.find("vec3 transformed = vec3(position);") != std::string::npos);
+    CHECK(vs.find("gl_Position = projectionMatrix * mvPosition;") != std::string::npos);
+    CHECK(vs.find("#include") == std::string::npos);
+    CHECK(fs.find("uniform vec3 cameraPosition;") != std::string::npos);
+    CHECK(fs.find("attribute") == std::string::npos);
+    // RawShaderMaterial: chunks resolved, no prefix
+    ok = ShaderLib::buildSources(true, "", {}, "attribute vec3 position;\nvoid main() { gl_Position = vec4(position, 1.0); }\n",
+                                 "void main() {\n#include <dithering_fragment>\ngl_FragColor = vec4(1.0); }\n", vs, fs, &err);
+    CHECK(ok);
+    CHECK(vs.find("uniform mat4") == std::string::npos);
+    CHECK(vs.find("attribute vec3 position;") == 0);
+    // "#version 300 es" moves to the top, GLSL 3 mappings follow
+    ok = ShaderLib::buildSources(false, "", {}, "#version 300 es\nout vec2 vUv;\nvoid main() { vUv = uv; }\n",
+                                 "#version 300 es\nvoid main() { gl_FragColor = vec4(1.0); }\n", vs, fs, &err);
+    CHECK(ok);
+    CHECK(vs.find("#version 300 es\n") == 0);
+    CHECK(vs.find("#define attribute in") != std::string::npos);
+    CHECK(fs.find("#define gl_FragColor pc_fragColor") != std::string::npos);
+    CHECK(vs.find("#version", 3) == std::string::npos);
+    // unsupported / unknown chunks: clear errors
+    ok = ShaderLib::buildSources(false, "", {}, "#include <lights_pars_begin>\nvoid main() {}\n", "void main() {}\n", vs, fs, &err);
+    CHECK(!ok);
+    CHECK(err.find("lights_pars_begin") != std::string::npos);
+    CHECK(err.find("not supported on the PICA") != std::string::npos);
+    ok = ShaderLib::buildSources(false, "", {}, "void main() {}\n", "#include <no_such_chunk>\nvoid main() {}\n", vs, fs, &err);
+    CHECK(!ok);
+    CHECK(err.find("unknown chunk") != std::string::npos);
+    CHECK(err.find("fragment shader") == 0);
+    // deterministic: same input, same text (baked programs are keyed by it)
+    std::string vs2, fs2;
+    ShaderLib::buildSources(false, "", {}, "void main() { gl_Position = vec4(0.0); }\n", "void main() { gl_FragColor = vec4(1.0); }\n", vs, fs, &err);
+    ShaderLib::buildSources(false, "", {}, "void main() { gl_Position = vec4(0.0); }\n", "void main() { gl_FragColor = vec4(1.0); }\n", vs2, fs2, &err);
+    CHECK(vs == vs2 && fs == fs2);
+}

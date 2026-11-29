@@ -60,6 +60,7 @@ lib:
 
 $(BUILD): lib
 	@[ -d $@ ] || mkdir -p $@
+	@$(MAKE) --no-print-directory -C tools/threeds-glsl
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 
 examples: all

@@ -1,8 +1,9 @@
 // ThreeDS example: GLSL ShaderMaterial (three.js style: vertexShader / fragmentShader strings).
-//  - source/shaders/ocean.* and rim.* are baked at build time (Opengl3DS glsl2pica --bake, rule in
-//    examples/common.mk): ShaderMaterial passes the exact source texts, Opengl3DS finds them by
-//    hash and loads the compiled program, nothing is compiled on the device.
-//  - The twisted sphere uses rim.vert with "#define TWIST 2.5" prepended at run time: that text
+//  - source/shaders/ocean.* (ShaderMaterial: three.js prefix with the built-in uniforms / attributes)
+//    and rim.raw.* (RawShaderMaterial) are expanded by tools/threeds-glsl and baked at build time
+//    (Opengl3DS glsl2pica --bake, rule in examples/common.mk): the renderer builds the same final
+//    texts, Opengl3DS finds them by hash and loads the compiled program.
+//  - The twisted sphere uses rim.raw.vert with "#define TWIST 2.5" prepended at run time: that text
 //    was not baked, so it falls back to Opengl3DS's runtime GLSL compiler (the log shows the
 //    baked / compiled counters).
 #include <3ds.h>
@@ -11,7 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
-#include "baked_shaders.h"
+#include "shader_sources.h"
 
 using namespace three;
 
@@ -39,16 +40,15 @@ int main() {
     ocean->vertexShader = ocean_vert;
     ocean->fragmentShader = ocean_frag;
     ocean->uniforms["time"] = 0.0f;
-    ocean->uniforms["map"] = 0;
+    ocean->uniforms["map"] = tex;  // sampler uniform holding a texture (bound to a free unit)
     ocean->uniforms["deep"] = Vector3(0.05f, 0.15f, 0.35f);
-    ocean->textures[0] = tex;
     ocean->side = DoubleSide;
     auto sea = Mesh::create(PlaneGeometry::create(9, 5, 40, 20), ocean);
     sea->rotation.x = -MathUtils::PI / 2;
     scene->add(sea);
 
     // rim-lit sphere: baked
-    auto rim = ShaderMaterial::create();
+    auto rim = std::make_shared<RawShaderMaterial>();
     rim->vertexShader = rim_vert;
     rim->fragmentShader = rim_frag;
     rim->uniforms["time"] = 0.0f;
@@ -57,7 +57,7 @@ int main() {
     scene->add(ball);
 
     // twisted box: the same shader with a define prepended -> not baked -> runtime compiler
-    auto twist = ShaderMaterial::create();
+    auto twist = std::make_shared<RawShaderMaterial>();
     twist->vertexShader = std::string("#define TWIST 2.5\n") + rim_vert;
     twist->fragmentShader = rim_frag;
     twist->uniforms["time"] = 0.0f;

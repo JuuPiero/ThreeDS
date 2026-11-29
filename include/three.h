@@ -32,3 +32,5 @@
 #endif
 #include "three/renderers/RenderTarget.h"
 #include "three/renderers/Renderer.h"
+#include "three/materials/ShaderLib.h"
+#include "three/extras/RenderUtils.h"

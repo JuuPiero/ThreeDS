@@ -3,9 +3,12 @@
 #     include ../common.mk
 # Sources: source/*.cpp, *.v.pica (picasso shaders, embedded as <name>_shbin.h);
 # romfs/ (optional) is packed into the .3dsx.
-# GLSL for ShaderMaterial: source/shaders/<name>.vert + <name>.frag are baked at build time by
-# Opengl3DS's glsl2pica --bake into baked_shaders.c / .h (sources as <name>_vert / <name>_frag
-# strings, program containers registered by hash): ShaderMaterial loads them without compiling.
+# GLSL for ShaderMaterial: source/shaders/<name>.vert + <name>.frag (ShaderMaterial: three.js
+# prefixes) and <name>.raw.vert + <name>.raw.frag (RawShaderMaterial) are expanded by
+# tools/bin/threeds-glsl (prefixes + #include chunks, exactly like the renderer) and the results
+# baked by Opengl3DS's glsl2pica --bake (baked_shaders.c, programs registered by hash).
+# shader_sources.h declares the sources as written (<name>_vert / <name>_frag): assign those to
+# material.vertexShader / fragmentShader and the renderer finds the baked program.
 # OPENGL3DS = Opengl3DS checkout (default ../../../Opengl3DS next to ThreeDS).
 #---------------------------------------------------------------------------------
 .SUFFIXES:
@@ -50,12 +53,14 @@ PICAFILES := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.v.pica)))
 SHADERVERT := $(wildcard $(CURDIR)/source/shaders/*.vert)
 export BAKEINPUTS := $(foreach v,$(SHADERVERT),$(v) $(v:.vert=.frag))
 export GLSL2PICA := $(OPENGL3DS)/tools/bin/glsl2pica$(if $(wildcard $(OPENGL3DS)/tools/bin/glsl2pica.exe),.exe,)
+export THREEDS_GLSL := $(THREEDS)/tools/bin/threeds-glsl$(if $(findstring Windows,$(OS)),.exe,$(if $(wildcard $(THREEDS)/tools/bin/threeds-glsl.exe),.exe,))
+export SHADERNAMES := $(foreach v,$(SHADERVERT),$(firstword $(subst ., ,$(notdir $(v)))))
 
 export LD := $(CXX)
-export OFILES_SOURCES := $(CPPFILES:.cpp=.o) $(if $(SHADERVERT),baked_shaders.o,)
+export OFILES_SOURCES := $(CPPFILES:.cpp=.o) $(if $(SHADERVERT),baked_shaders.o shader_sources.o,)
 export OFILES_BIN     := $(PICAFILES:.v.pica=.shbin.o)
 export OFILES         := $(OFILES_BIN) $(OFILES_SOURCES)
-export HFILES         := $(PICAFILES:.v.pica=_shbin.h) $(if $(SHADERVERT),baked_shaders.h,)
+export HFILES         := $(PICAFILES:.v.pica=_shbin.h) $(if $(SHADERVERT),baked_shaders.h shader_sources.h,)
 export INCLUDE  := $(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) -I$(THREEDS)/include \
                    -I$(OPENGL3DS)/include $(foreach dir,$(CTRULIB),-I$(dir)/include) -I$(CURDIR)/$(BUILD)
 export LIBPATHS := -L$(THREEDS)/lib -L$(OPENGL3DS)/lib $(foreach dir,$(CTRULIB),-L$(dir)/lib)
@@ -88,9 +93,14 @@ $(OUTPUT).elf : $(OFILES) $(THREEDS)/lib/libthreeds.a $(OPENGL3DS)/lib/libopengl
 	@echo $(notdir $<)
 	@$(bin2o)
 
-baked_shaders.c baked_shaders.h : $(BAKEINPUTS)
-	@echo baking GLSL: $(notdir $(BAKEINPUTS))
-	@$(GLSL2PICA) --bake baked_shaders.c $(BAKEINPUTS)
+$(THREEDS_GLSL):
+	@$(MAKE) --no-print-directory -C $(THREEDS)/tools/threeds-glsl
+
+baked_shaders.c baked_shaders.h shader_sources.c shader_sources.h : $(BAKEINPUTS) $(THREEDS_GLSL)
+	@echo expanding + baking GLSL: $(notdir $(BAKEINPUTS))
+	@mkdir -p glsl
+	@$(THREEDS_GLSL) glsl shader_sources.c $(BAKEINPUTS)
+	@$(GLSL2PICA) --bake baked_shaders.c $(foreach n,$(SHADERNAMES),glsl/x_$(n).vert glsl/x_$(n).frag)
 
 -include $(DEPSDIR)/*.d
 

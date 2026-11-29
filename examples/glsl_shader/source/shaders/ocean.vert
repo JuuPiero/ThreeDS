@@ -1,10 +1,6 @@
-// three.js-style ShaderMaterial vertex shader (built-in uniforms / attributes set by ThreeDS)
-uniform mat4 projectionMatrix;
-uniform mat4 modelViewMatrix;
-uniform mat3 normalMatrix;
+// three.js-style ShaderMaterial vertex shader: projectionMatrix, modelViewMatrix, normalMatrix,
+// position, uv... come from the prefix ThreeDS adds (like three.js)
 uniform float time;
-attribute vec3 position;
-attribute vec2 uv;
 varying vec2 vUv;
 varying vec4 vColor;
 void main() {

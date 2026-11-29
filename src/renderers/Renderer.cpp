@@ -11,6 +11,7 @@
 #include <map>
 #include "three/core/Raycaster.h"
 #include "three/extras/RenderUtils.h"
+#include "three/materials/ShaderLib.h"
 #include "three/lights/Light.h"
 #include "three/materials/Material.h"
 #include "three/math/MathUtils.h"
@@ -281,7 +282,7 @@ struct ShaderProgram {
     GLuint program = 0, vs = 0, gs = 0, fs = 0;
     bool ok = false;
     bool glsl = false;     // GLSL program: gl_Position in GL clip space (Opengl3DS applies the clip fix)
-    GLint uProj = -1, uMV = -1, uModel = -1, uView = -1, uNormal = -1, uCamPos = -1;
+    GLint uProj = -1, uMV = -1, uModel = -1, uView = -1, uNormal = -1, uCamPos = -1, uOrtho = -1;
     GLint aPos = -1, aNormal = -1, aUv = -1, aUv1 = -1, aColor = -1, aSkinIndex = -1, aSkinWeight = -1;
     std::map<std::string, GLint> uniforms;
     ~ShaderProgram() {
@@ -2239,12 +2240,22 @@ struct Renderer::Impl {
             // GLSL: Opengl3DS loads the program baked at build time for these exact sources
             // (glsl2pica --bake, see examples/common.mk) or compiles them on the device
             sp->glsl = true;
-            const char* src = m.vertexShader.c_str();
+            // final texts: three.js prefixes (ShaderMaterial) + #include chunks, exactly as
+            // tools/threeds-glsl expands them for baking
+            std::string vsText, fsText, err;
+            bool raw = m.type == MaterialType::RawShader;
+            bool hasFs = !m.fragmentShader.empty();
+            if (!ShaderLib::buildSources(raw, m.glslVersion, m.defines, m.vertexShader, hasFs ? m.fragmentShader : std::string("void main() {}\n"),
+                                         vsText, fsText, &err)) {
+                std::printf("ThreeDS: ShaderMaterial '%s': %s\n", m.name.c_str(), err.c_str());
+                return nullptr;
+            }
+            const char* src = vsText.c_str();
             glShaderSource(sp->vs, 1, &src, nullptr);
             glCompileShader(sp->vs);
-            if (!m.fragmentShader.empty()) {
+            if (hasFs) {
                 sp->fs = glCreateShader(GL_FRAGMENT_SHADER);
-                const char* fsrc = m.fragmentShader.c_str();
+                const char* fsrc = fsText.c_str();
                 glShaderSource(sp->fs, 1, &fsrc, nullptr);
                 glCompileShader(sp->fs);
             }
@@ -2284,6 +2295,7 @@ struct Renderer::Impl {
         sp->uView = glGetUniformLocation(p, "viewMatrix");
         sp->uNormal = glGetUniformLocation(p, "normalMatrix");
         sp->uCamPos = glGetUniformLocation(p, "cameraPosition");
+        sp->uOrtho = glGetUniformLocation(p, "isOrthographic");
         sp->aPos = glGetAttribLocation(p, "position");
         sp->aNormal = glGetAttribLocation(p, "normal");
         sp->aUv = glGetAttribLocation(p, "uv");
@@ -2320,6 +2332,27 @@ struct Renderer::Impl {
         setLighting(m.lights);
         setCubeEnabled(false);
         setBumpUnit(-1);
+        if (m.lights) {
+            // fragment lighting of a ShaderMaterial: white material (the shader applies its own
+            // colors to gl3ds_FragmentPrimaryColor), Blinn-Phong highlight of uniform "shininess"
+            if (perObjectLights) selectLights(mesh);
+            setShadowLight(nullptr);
+            float shin = 30;
+            auto it = m.uniforms.find("shininess");
+            if (it != m.uniforms.end() && it->second.kind == Uniform::Kind::Float) shin = MathUtils::clamp(it->second.v[0], 0.0f, 128.0f);
+            float key[14] = {1, 1, 1, 1, 1, 1, 0.5f, 0.5f, 0.5f, shin, 2, 0, 0, 0};
+            if (!litKeyValid || std::memcmp(key, litKey, sizeof(key)) != 0) {
+                std::memcpy(litKey, key, sizeof(key));
+                litKeyValid = true;
+                static const float white[4] = {1, 1, 1, 1}, spec[4] = {0.5f, 0.5f, 0.5f, 1}, black[4] = {0, 0, 0, 1};
+                glMaterialLut3DS(GL_LUT_INPUT_NH_3DS, nullptr);
+                glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, white);
+                glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, white);
+                glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, spec);
+                glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, black);
+                glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, shin);
+            }
+        }
         useProgram(sp->program);
         // built-in uniforms (row-major registers: transpose = GL_TRUE semantics of picasso)
         if (sp->uProj >= 0) {
@@ -2341,6 +2374,11 @@ struct Renderer::Impl {
             cp.setFromMatrixPosition(cam.matrixWorld);
             glUniform3f(sp->uCamPos, cp.x, cp.y, cp.z);
         }
+        if (sp->uOrtho >= 0) glUniform1i(sp->uOrtho, cam.projectionMatrix.elements[11] == 0 ? 1 : 0);
+        // sampler uniforms holding textures take the units after material.textures[]
+        int nextUnit = 0;
+        for (int u = 0; u < 3; u++)
+            if (m.textures[u]) nextUnit = u + 1;
         for (auto& kv : m.uniforms) {
             GLint loc = uniformLocation(*sp, kv.first);
             if (loc < 0) continue;
@@ -2352,9 +2390,22 @@ struct Renderer::Impl {
                 case Uniform::Kind::Vec4: case Uniform::Kind::Color: glUniform4f(loc, u.v[0], u.v[1], u.v[2], u.v[3]); break;
                 case Uniform::Kind::Mat3: glUniformMatrix3fv(loc, 1, GL_FALSE, u.v); break;
                 case Uniform::Kind::Mat4: glUniformMatrix4fv(loc, 1, GL_FALSE, u.v); break;
-                case Uniform::Kind::Int: glUniform1i(loc, u.i); break;
+                case Uniform::Kind::Int: case Uniform::Kind::Bool: glUniform1i(loc, u.i); break;
                 case Uniform::Kind::Vec4Array:
                     if (!u.array.empty()) glUniform4fv(loc, (GLsizei)u.array.size(), &u.array[0].x);
+                    break;
+                case Uniform::Kind::Texture:
+                    if (u.texture && nextUnit < 3) {
+                        Texture* tx = u.texture.get();
+                        if (tx->isCubeTexture()) {
+                            // samplerCube: GL unit 0 (cube maps exist only on PICA unit 0)
+                            if (bindCube(tx)) glUniform1i(loc, 0);
+                        } else {
+                            bindTexture(nextUnit, tx);
+                            glUniform1i(loc, nextUnit);
+                            nextUnit++;
+                        }
+                    }
                     break;
                 default: break;
             }

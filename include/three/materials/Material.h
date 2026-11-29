@@ -12,6 +12,7 @@
 // Color is the base color for every material (three.js has it on most material classes).
 #pragma once
 #include <map>
+#include <type_traits>
 #include <string>
 #include <vector>
 #include "../constants.h"
@@ -266,11 +267,12 @@ public:
 
 // A uniform value of a ShaderMaterial (three.js { value: ... }).
 struct Uniform {
-    enum class Kind : uint8_t { None, Float, Vec2, Vec3, Vec4, Color, Mat3, Mat4, Int, Vec4Array };
+    enum class Kind : uint8_t { None, Float, Vec2, Vec3, Vec4, Color, Mat3, Mat4, Int, Vec4Array, Texture, Bool };
     Kind kind = Kind::None;
     float v[16] = {0};
     int i = 0;
     std::vector<Vector4> array;
+    Ptr<three::Texture> texture;  // sampler uniforms (GLSL): bound to a free texture unit
 
     Uniform() = default;
     Uniform(float f) { *this = f; }
@@ -282,6 +284,10 @@ struct Uniform {
     Uniform(const Matrix3& x) { *this = x; }
     Uniform(const Matrix4& x) { *this = x; }
     Uniform(const std::vector<Vector4>& a) { *this = a; }
+    Uniform(const Ptr<three::Texture>& t) { *this = t; }
+    template <class T, class = typename std::enable_if<std::is_base_of<three::Texture, T>::value>::type>
+    Uniform(const Ptr<T>& t) { *this = std::static_pointer_cast<three::Texture>(t); }
+    Uniform(bool b) { kind = Kind::Bool; i = b ? 1 : 0; }
     Uniform& operator=(float f) { kind = Kind::Float; v[0] = f; return *this; }
     Uniform& operator=(int x) { kind = Kind::Int; i = x; return *this; }
     Uniform& operator=(const Vector2& x) { kind = Kind::Vec2; v[0] = x.x; v[1] = x.y; return *this; }
@@ -291,6 +297,9 @@ struct Uniform {
     Uniform& operator=(const Matrix3& x) { kind = Kind::Mat3; for (int k = 0; k < 9; k++) v[k] = x.elements[k]; return *this; }
     Uniform& operator=(const Matrix4& x) { kind = Kind::Mat4; for (int k = 0; k < 16; k++) v[k] = x.elements[k]; return *this; }
     Uniform& operator=(const std::vector<Vector4>& a) { kind = Kind::Vec4Array; array = a; return *this; }
+    Uniform& operator=(const Ptr<three::Texture>& t) { kind = Kind::Texture; texture = t; return *this; }
+    template <class T, class = typename std::enable_if<std::is_base_of<three::Texture, T>::value>::type>
+    Uniform& operator=(const Ptr<T>& t) { return *this = std::static_pointer_cast<three::Texture>(t); }
 };
 
 // One PICA texture combiner stage: the fragment "shader" of a ShaderMaterial.
@@ -350,6 +359,11 @@ public:
     }
     std::string vertexShader;               // GLSL ES source (baked or compiled by Opengl3DS)
     std::string fragmentShader;             // GLSL ES source (lowered onto the combiners)
+    // three.js defines (#define NAME value lines before the sources) and glslVersion ("" = GLSL ES
+    // 1.00, "300 es"). Changing them changes the text: baked programs only match the build-time
+    // defaults (none), anything else is compiled at run time.
+    std::map<std::string, std::string> defines;
+    std::string glslVersion;
     std::vector<uint8_t> vertexShaderBinary;// picasso .shbin bytes
     int vertexShaderEntry = 0;              // DVLE index (several shaders in one shbin)
     std::vector<uint8_t> geometryShaderBinary;  // optional .shbin with a geometry shader

@@ -1,3 +1,4 @@
+// RawShaderMaterial (file name .raw.vert: no prefix, everything declared here).
 // Rim lighting: fresnel-like term from the eye-space normal and view direction
 uniform mat4 projectionMatrix;
 uniform mat4 modelViewMatrix;
