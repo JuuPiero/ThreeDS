@@ -105,7 +105,7 @@ Hoặc dùng `examples/common.mk`: Makefile của ứng dụng chỉ cần
 | `mixer.addEventListener('finished', fn)` | `mixer.onFinished = [](AnimationAction&, int dir) {...}`; `onLoop` |
 | `raycaster.setFromCamera(pointer, camera)` | giống hệt; `Raycaster::screenToNDC(px, py, 320, 240)` cho màn cảm ứng |
 | `intersectObject(obj, true)` | trả về `std::vector<Intersection>` (`object` là con trỏ thường) |
-| `new THREE.ShaderMaterial({vertexShader, fragmentShader, uniforms})` | `ShaderMaterial`: `vertexShader`/`fragmentShader` (GLSL, chờ trình biên dịch GLSL của Opengl3DS), hiện dùng `vertexShaderBinary` (picasso `.shbin`) + `combiners` (tầng TEV thay fragment shader); `uniforms["time"] = 1.0f` |
+| `new THREE.ShaderMaterial({vertexShader, fragmentShader, uniforms})` | `ShaderMaterial`: `vertexShader`/`fragmentShader` là chuỗi GLSL ES 1.00 (biên dịch sẵn lúc build, xem bên dưới), hoặc `vertexShaderBinary` (picasso `.shbin`) + `combiners` (tầng TEV); `uniforms["time"] = 1.0f` |
 | `scene.background = new Color()` / texture | `scene->setBackground(Color)` / `setBackground(texture)` |
 | `scene.fog = new THREE.Fog(c, near, far)` / `FogExp2` | `Fog::create(c, near, far)` / `FogExp2::create(c, density)` |
 | `new THREE.CanvasTexture(canvas)` | `CanvasTexture::create(w, h)` + `getContext()` (`Canvas2D`: `fillRect`, `fillText` font 8×8, `line`, `fillCircle`) |
@@ -175,7 +175,16 @@ Custom + `blendSrc/Dst/Equation`), `premultipliedAlpha`, `vertexColors`, `fog`, 
 - `MeshNormalMaterial` (màu từ pháp tuyến không gian camera, tính trên CPU), `SpriteMaterial`
   (`rotation`, `sizeAttenuation`), `PointsMaterial` (`size`, `sizeAttenuation`), `LineBasicMaterial`
   (`linewidth` tính bằng pixel — vẽ được nét dày hơn 1 pixel, khác WebGL).
-- `ShaderMaterial` / `RawShaderMaterial`: vertex shader picasso + tầng combiner, uniform theo tên,
+- `ShaderMaterial` / `RawShaderMaterial` bằng **GLSL** như three.js: `vertexShader` / `fragmentShader`
+  là chuỗi GLSL ES 1.00 (trình biên dịch GLSL → PICA / TEV của Opengl3DS, giới hạn của fragment
+  shader xem README của Opengl3DS). Đặt `source/shaders/<tên>.vert` + `<tên>.frag` trong ví dụ:
+  `examples/common.mk` gọi `glsl2pica --bake` lúc build, sinh `baked_shaders.c/.h` với chuỗi nguồn
+  `<tên>_vert` / `<tên>_frag` và chương trình đã biên dịch, khóa theo hash của nguồn. Lúc chạy,
+  Opengl3DS tra hash trước; chỉ khi không có (nguồn bị sửa, ghép chuỗi lúc chạy) mới biên dịch tại
+  chỗ (cần bản lib đầy đủ; `libopengl3ds_noglsl.a` nhỏ hơn ~150 KB nhưng chỉ chạy shader đã bake).
+  `gl3dsGetStats()` cho biết số chương trình bake / biên dịch lúc chạy (ví dụ `glsl_shader`).
+  Uniform dựng sẵn giống phần dưới (projection GLSL không cần sửa tay, trình biên dịch tự sửa clip space).
+- `ShaderMaterial` / `RawShaderMaterial` kiểu cũ: vertex shader picasso + tầng combiner, uniform theo tên,
   uniform dựng sẵn `projectionMatrix` (đã sửa clip space PICA), `modelViewMatrix`, `modelMatrix`,
   `viewMatrix`, `normalMatrix`, `cameraPosition`; thuộc tính theo tên `position`, `normal`, `uv`,
   `uv1`, `color`, `skinIndex`, `skinWeight`; `lights = true` bật fragment lighting.
@@ -253,8 +262,9 @@ thưa (sparse). Ảnh lớn được thu nhỏ theo `maxTextureSize` (mặc đ�
   chỉ có 96 thanh ghi uniform float — đủ cho ~25 xương dạng 3×4 nhưng vertex shader skinning còn
   phải tự tính quaternion pháp tuyến cho fragment lighting; skinning CPU giữ được pipeline cố
   định, số xương tùy ý, và chỉ chạy cho vật nhìn thấy (một lần mỗi frame kể cả khi vẽ 3D hai mắt).
-- **Không có fragment shader GLSL**: phần fragment của `ShaderMaterial` là các tầng combiner (TEV);
-  `vertexShader` / `fragmentShader` dạng GLSL sẽ dùng được khi Opengl3DS có trình biên dịch GLSL.
+- **Fragment shader GLSL bị giới hạn bởi phần cứng**: được dịch thành tối đa 6 tầng combiner (TEV),
+  không có phép toán tùy ý theo pixel (tọa độ texture phải là varying, không vòng lặp phụ thuộc
+  pixel...); vertex shader tối đa 512 lệnh PICA. Shader vượt giới hạn báo lỗi rõ ràng lúc build.
 - Không có tone mapping, color management, logarithmic depth, clipping planes, LOD, morph.
 
 ## Ví dụ
@@ -271,6 +281,7 @@ Mỗi thư mục trong `examples/` build ra một `.3dsx`; ảnh chụp từ Cit
 | `stereo` | StereoCamera + thanh trượt 3D: vật trước mặt phẳng hội tụ nổi ra, vật sau lùi vào. | `screenshots/stereo.png` (Citra side-by-side) |
 | `instancing_points` | 900 hộp InstancedMesh tĩnh (một lệnh vẽ) + 24 cầu động (vẽ từng instance), 2000 điểm thiên hà màu theo đỉnh, trục LineSegments, quỹ đạo LineLoop, wireframe. | `screenshots/instancing_points.png` |
 | `toon_shader` | MeshToonMaterial (gradient 3 tông / mặc định), ShaderMaterial picasso (sóng + combiner), MeshNormalMaterial, Phong để so sánh. | `screenshots/toon_shader.png` |
+| `glsl_shader` | ShaderMaterial GLSL: mặt biển (sóng trong vertex shader, texture + màu theo độ cao) và cầu rim light bake sẵn lúc build; hộp xoắn dùng cùng shader thêm `#define TWIST 2.5` lúc chạy → biên dịch tại chỗ; log debug in `programs baked 2, compiled at run time 1`. | `screenshots/glsl_shader.png` |
 | `many_lights` | 16 đèn điểm trên lưới ô: mỗi ô dùng 8 đèn gần nhất. | `screenshots/many_lights.png` |
 
 Tài nguyên mẫu: `assets/textures` (sinh bằng `tools/mkassets.cpp` + `tex3ds`, không dùng ảnh của
@@ -309,7 +320,8 @@ bên thứ ba), `assets/models` (xem `assets/models/CREDITS.md`: Fox — CC0 / C
 
 - Shadow map (cần depth texture trong Opengl3DS), cube map / envMap, normal map (bump mapping của
   PICA), morph target, `SkeletonUtils.clone`, LOD.
-- ShaderMaterial bằng GLSL khi Opengl3DS có trình biên dịch GLSL → PICA.
+- Opengl3DS v2 đã có cube map, depth texture / shadow map, texgen: còn phải nối vào `envMap`,
+  `castShadow` / `receiveShadow` của ThreeDS.
 - Skinning bằng vertex shader cho mô hình ít xương (tùy chọn).
 - Kiểm tra và đo trên máy 3DS thật.
 

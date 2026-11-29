@@ -73,11 +73,19 @@ third_party/                    stb_image.h, font8x8_basic.h
   bounds tracked. Called from projectObject for visible meshes when `skeleton->frame` changed;
   `skeleton->update()` once per renderer frame (`renderFrame_` vs Impl::frameId, bumped by swapBuffers)
   so stereo / two-screen renders skin once. Culling uses the last skinned bounds (x1.25).
-- **ShaderMaterial**: `vertexShaderBinary` (picasso) now; `vertexShader` / `fragmentShader` GLSL strings
-  go to glShaderSource / glCompileShader (fails until Opengl3DS gets its GLSL compiler: logged once,
-  object skipped). Uniforms by name (glGetUniformLocation, cached per program). Matrices are uploaded
-  column-major with GL_FALSE (Opengl3DS writes rows into the PICA registers); projection gets
-  `gl3dsFixProjection`.
+- **ShaderMaterial**: GLSL `vertexShader` + `fragmentShader` strings (GLSL ES 1.00, compiled by
+  Opengl3DS: VS → PICA code, FS → TEV) are used when `vertexShaderBinary` (picasso, with `combiners`)
+  is empty. GLSL goes through glShaderSource / glCompileShader / glLinkProgram: Opengl3DS looks the
+  exact source text up in its baked table first (FNV-1a of the bytes, `gl3dsRegisterBakedPrograms`)
+  and only compiles at run time when missing (needs the full lib; with `libopengl3ds_noglsl.a`
+  unbaked shaders fail: info log printed once, object skipped). examples/common.mk bakes
+  `source/shaders/<name>.vert` + `.frag` into `baked_shaders.c/.h` (`<name>_vert` / `<name>_frag`
+  strings — use those exact strings, any edit means a runtime compile). The program lives in the
+  material's renderData_, rebuilt when `version()` changes. Uniforms by name (glGetUniformLocation, cached per program). Matrices are uploaded
+  column-major with GL_FALSE (Opengl3DS writes rows into the PICA registers); picasso projections get
+  `gl3dsFixProjection`, GLSL ones must NOT (the compiler adds the clip fix itself).
+- Lighting: the renderer asks for `GL_LIGHT_MODEL_LOCAL_VIEWER` (three.js speculars); Opengl3DS's
+  default became GL's infinite viewer in its v2.
 - **Textures**: flipY = flip rows before upload (GL t = 0 = first uploaded row). glTF / DataTexture /
   render targets use flipY = false. t3x data is already in PICA order: imported via citro3d's
   Tex3DS_TextureImport into a temporary C3D_Tex, copied into `nativeLevels`, uploaded with the
