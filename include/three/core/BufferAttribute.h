@@ -86,7 +86,7 @@ public:
     // GPU state, managed by the renderer.
     mutable unsigned glBuffer_ = 0;
     mutable uint32_t glVersion_ = 0xFFFFFFFFu;
-    mutable unsigned glAux_ = 0;      // renderer-specific (e.g. 16-bit copy of 32-bit indices)
+    mutable unsigned glAux_ = 0;      // renderer-specific: index element size in bytes (1 / 2), NOT a GL name
 
 protected:
     std::vector<uint8_t> bytes_;

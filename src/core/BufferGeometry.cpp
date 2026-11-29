@@ -265,7 +265,7 @@ int BufferGeometry::vertexCount() const {
 
 void BufferGeometry::dispose() {
     auto drop = [](BufferAttribute* a) {
-        if (a && (a->glBuffer_ || a->glAux_) && detail::onBufferDelete) detail::onBufferDelete(a->glBuffer_, a->glAux_);
+        if (a && a->glBuffer_ && detail::onBufferDelete) detail::onBufferDelete(a->glBuffer_, 0);  // glAux_ = element size, not a name
         if (a) {
             a->glBuffer_ = 0;
             a->glAux_ = 0;

@@ -33,7 +33,8 @@ BufferAttribute::BufferAttribute(const float* data, int count_, int itemSize_)
 }
 
 BufferAttribute::~BufferAttribute() {
-    if ((glBuffer_ || glAux_) && detail::onBufferDelete) detail::onBufferDelete(glBuffer_, glAux_);
+    // glAux_ is renderer data (index element size), never a GL buffer name: only glBuffer_ is deleted
+    if (glBuffer_ && detail::onBufferDelete) detail::onBufferDelete(glBuffer_, 0);
 }
 
 float BufferAttribute::getComponent(int index, int c) const {
