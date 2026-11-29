@@ -16,14 +16,24 @@ Opengl3DS as three.js to WebGL: every GPU access is a GL call. API mirrors three
 ```
 include/three.h                 umbrella header
 include/three/<dir>/*.h         mirrors three.js src/ (math, core, objects, cameras, lights, materials,
-                                geometries, textures, loaders, animation, renderers, scenes, extras/Json)
-src/<dir>/*.cpp                 everything except src/renderers is pure (host-testable, no 3DS headers;
-                                TextureLoader's t3x path is #ifdef __3DS__)
+                                geometries, textures, loaders, animation, renderers, scenes, extras,
+                                postprocessing)
+src/<dir>/*.cpp                 everything except src/renderers and src/postprocessing is pure (host-testable,
+                                no 3DS headers; TextureLoader's t3x path is #ifdef __3DS__)
 src/renderers/Renderer.cpp      the only GL code (Renderer::Impl: render lists, state cache, combiner
-                                programs, lights, CPU expansion of points / lines, instancing, ShaderMaterial)
+                                programs, lights, CPU expansion of points / lines, instancing, ShaderMaterial,
+                                env maps, normal maps, shadow passes, tone-map stages)
+src/renderers/shaders/*.v.pica  library picasso shaders (lit_tbn: normal maps, post: EffectComposer quads),
+                                built into the lib as <name>_shbin.h by the lib Makefile
+src/extras/RenderUtils.cpp      pure renderer helpers (TBN quaternions, bump -> normal, shadow / planar
+                                matrices, tone-map fits): host-tested
+src/materials/ShaderLib.cpp     ShaderMaterial prefixes + #include chunks (pure; also compiled into
+                                tools/bin/threeds-glsl)
+src/postprocessing/             EffectComposer + passes (Renderer API + post_shbin.h, not host-tested)
 tests/                          host unit tests (make tests; g++ from E:\App\msys64\ucrt64, -static)
-examples/<name>/                one .3dsx each (common.mk, source/, romfs/)
-tools/                          shot.sh / citra-shot.ps1 / crop.ps1 (Citra screenshots), mkassets.cpp
+examples/<name>/                one .3dsx each (common.mk, source/, romfs/, source/shaders/*.vert|frag)
+tools/                          shot.sh / citra-shot.ps1 / crop.ps1 (Citra screenshots), mkassets.cpp,
+                                threeds-glsl/ (build-time GLSL expansion, -> tools/bin)
 assets/                         example textures (generated) and models (CREDITS.md)
 third_party/                    stb_image.h, font8x8_basic.h
 ```
@@ -73,17 +83,24 @@ third_party/                    stb_image.h, font8x8_basic.h
   bounds tracked. Called from projectObject for visible meshes when `skeleton->frame` changed;
   `skeleton->update()` once per renderer frame (`renderFrame_` vs Impl::frameId, bumped by swapBuffers)
   so stereo / two-screen renders skin once. Culling uses the last skinned bounds (x1.25).
-- **ShaderMaterial**: GLSL `vertexShader` + `fragmentShader` strings (GLSL ES 1.00, compiled by
+- **ShaderMaterial**: GLSL `vertexShader` + `fragmentShader` strings (GLSL ES 1.00 / 3.00, compiled by
   Opengl3DS: VS → PICA code, FS → TEV) are used when `vertexShaderBinary` (picasso, with `combiners`)
-  is empty. GLSL goes through glShaderSource / glCompileShader / glLinkProgram: Opengl3DS looks the
-  exact source text up in its baked table first (FNV-1a of the bytes, `gl3dsRegisterBakedPrograms`)
-  and only compiles at run time when missing (needs the full lib; with `libopengl3ds_noglsl.a`
-  unbaked shaders fail: info log printed once, object skipped). examples/common.mk bakes
-  `source/shaders/<name>.vert` + `.frag` into `baked_shaders.c/.h` (`<name>_vert` / `<name>_frag`
-  strings — use those exact strings, any edit means a runtime compile). The program lives in the
-  material's renderData_, rebuilt when `version()` changes. Uniforms by name (glGetUniformLocation, cached per program). Matrices are uploaded
-  column-major with GL_FALSE (Opengl3DS writes rows into the PICA registers); picasso projections get
-  `gl3dsFixProjection`, GLSL ones must NOT (the compiler adds the clip fix itself).
+  is empty. The renderer first builds the final texts with `ShaderLib::buildSources` (three.js
+  prefix for ShaderMaterial, none for RawShaderMaterial, `#include <chunk>` resolution, defines,
+  "#version" moved up) and gives those to glShaderSource / glCompileShader / glLinkProgram:
+  Opengl3DS looks the exact text up in its baked table first (FNV-1a of the bytes,
+  `gl3dsRegisterBakedPrograms`) and only compiles at run time when missing (needs the full lib;
+  with `libopengl3ds_noglsl.a` unbaked shaders fail: info log printed once, object skipped).
+  examples/common.mk runs `tools/bin/threeds-glsl` (same ShaderLib code) on
+  `source/shaders/<name>.vert/.frag` (ShaderMaterial) and `<name>.raw.vert/.frag` (Raw) → expanded
+  `glsl/x_<name>.*` → `glsl2pica --bake`; `shader_sources.h` holds the texts as written
+  (`<name>_vert` / `<name>_frag`). ShaderLib output must stay byte-identical between the tool and
+  the renderer (deterministic; the host test checks it). Unsupported three.js chunks are listed in
+  ShaderLib with the reason (error text names the chunk). The program lives in the material's
+  renderData_, rebuilt when `version()` changes. Uniforms by name (glGetUniformLocation, cached per
+  program); Texture uniforms take the units after `textures[]` (samplerCube → unit 0). Matrices are
+  uploaded column-major with GL_FALSE (Opengl3DS writes rows into the PICA registers); picasso
+  projections get `gl3dsFixProjection`, GLSL ones must NOT (the compiler adds the clip fix itself).
 - Lighting: the renderer asks for `GL_LIGHT_MODEL_LOCAL_VIEWER` (three.js speculars); Opengl3DS's
   default became GL's infinite viewer in its v2.
 - **Textures**: flipY = flip rows before upload (GL t = 0 = first uploaded row). glTF / DataTexture /
@@ -97,6 +114,45 @@ third_party/                    stb_image.h, font8x8_basic.h
 - **Ownership**: `std::shared_ptr` everywhere, `parent` raw. `remove()` keeps a local shared_ptr until
   the vector is consistent (the child may die at the end of remove()).
 - No RTTI / exceptions (-fno-rtti -fno-exceptions): type tests via `ObjectType` / `MaterialType`.
+
+- **Environment maps**: cube maps exist only on PICA unit 0, so an env-mapped material starts its
+  unit allocation at 1. Unit 0 = `GL_TEXTURE_CUBE_MAP` enabled (Opengl3DS picks the cube in combiner
+  mode only then) + `GL_REFLECTION_MAP` texgen (eye space) + texture matrix
+  `R(envMapRotation with three.js's sign flips) * diag(-1, 1, 1) * view^-1` (three.js samples
+  CubeTextures x-mirrored: flipEnvMap = -1). Equirect textures become a CubeTexture once
+  (`DerivedTexture` cached in the texture's renderData_). Multiply with reflectivity < 1 = 3 stages:
+  the previous result is written to the combiner buffer and read 2 stages later
+  (`Stage.bufRgb`). Sky box: a cube (VBO, positions = 3D texcoords) scaled to sqrt(near * far) with
+  the view rotation only, depth test off.
+- **Normal maps**: per-vertex tangent-frame quaternions (object space, `RenderUtils::tangentFrame`,
+  canonical w >= 0) in a renderer-private interleaved VBO (`BufferGeometry::tbnData_`), triangles
+  pick one sign per corner set and vertices are duplicated where needed (the PICA interpolates
+  quaternions linearly: q and -q blend through 0). The picasso shader `lit_tbn` rotates them with the
+  modelview quaternion as a 4x4 left-multiplication matrix (4 DP4), outputs view = -eye, and gives
+  unit 0 either uv, eye position (shadow) or the reflection vector (env). Lighting state, TEV and the
+  bump unit (`glLightingBumpMap3DS`) come from the normal setMaterial path (program param).
+- **Shadows**: PICA shadow maps per casting directional / spot light (LightShadow::renderData_ =
+  depth texture + FBO), rendered at most once per renderer frame (frameId) before the clear; casters
+  use flipped sides; receivers: unit 0 = shadow texture, eye-linear texgen (identity planes under an
+  identity modelview), texture matrix `RenderUtils::shadowMatrix(lightCam, camera.matrixWorld)`;
+  orthographic: window depth (+ bias in the matrix); spot: s, t, r scaled by 1 / far, r = w / far,
+  `GL_TEXTURE_SHADOW_PERSPECTIVE_3DS` and the bias as `GL_TEXTURE_SHADOW_BIAS_3DS`. The lighting unit
+  attenuates the uploaded slot of that light (`LightSlot::light`, `setShadowLight` after
+  `selectLights`, which setMaterial now does itself). Unverifiable in this Citra (no interlock):
+  the map reads back as one uniform value. PlanarShadowMap: receivers write stencil 0x80 (setMaterial
+  overrides their stencil state), casters are flattened on the CPU (positions divided by w, drawn with
+  the plain view matrix) and blended where the stencil is 0x80 (INCR → no double darkening).
+- **Dashes**: segments cut into dash pieces on the CPU (scratch `dashes`), then the usual line quads.
+- **Morph targets**: `Mesh::applyMorphTargets` (pure, cached by weights + versions) runs in
+  projectObject for visible meshes (and before skinning for SkinnedMesh); draw paths pass
+  `morphedPositions/Normals` like skinned arrays. Bounds include the targets.
+- **Tone mapping**: `RenderUtils::toneMapCoefficients` = least squares a y + b y^2 of the three.js
+  curve on [0, 1]; stages: buffer write on the last stage, A = MULTIPLY_ADD(y or 1 - y, const rgb,
+  const alpha) = (a + b y) / 4, B = A * buffer * 4. Only when `renderTarget_ == null` (three.js rule).
+- **EffectComposer**: render targets are power-of-two with `viewport` = screen size, so passes sample
+  the region `uv * (vw / W, vh / H)`; passes are ShaderMaterials with the `post` picasso shader
+  (uniform `uvTransform[3]`, one uv transform per unit) and CombinerStage programs; FullScreenQuad =
+  ortho camera + 2x2 plane rendered with autoClear off.
 
 ## Gotchas
 - Example Makefiles must include common.mk by absolute path
@@ -115,3 +171,20 @@ third_party/                    stb_image.h, font8x8_basic.h
   orthographic camera `size` is in pixels.
 - In Citra, timings (frame / render ms) are not meaningful; FPS drops with heavy CPU expansion.
 - Citra's "3D slider" reads 1.0 only with render_3d enabled; examples use a demo separation otherwise.
+- The PICA W-buffer depth (Opengl3DS's default for perspective projections) is z * scale + w *
+  offset: it is only right for modelviews whose w stays 1. Projective modelviews (planar shadows'
+  matrix scaled the depth by w) push geometry in front of / behind everything: flatten on the CPU.
+- Reflection texgen needs normals even for unlit materials: drawGeometry binds normals when
+  `lighting == 1 || texGen0 == 1` (a chrome MeshBasicMaterial looked like a window without it).
+- Unit 0 is shared by cube maps, shadow maps and the first ordinary texture: keep `setCubeEnabled`,
+  `setTexGen0` and the texture matrix of unit 0 consistent in every draw path (drawShaderMesh /
+  drawBackground disable the cube; Opengl3DS prefers the cube while GL_TEXTURE_CUBE_MAP is enabled).
+- Combiner buffer: a stage's buffer write is read 2 stages later; env Multiply and tone mapping both
+  chain through it (each reader exactly 2 after its writer, no other write in between).
+- Test pattern lesson: the tiles normal map and bricks.png both have 32-texel periods, so mortar lines
+  hid in the bevel grooves and looked like "map not sampled" — offset one of them when checking.
+- Citra on this PC: the NVIDIA Vulkan device sometimes fails with vk::OutOfDeviceMemoryError (BAR heap
+  used by other apps); `physical_device = 1` under `[Renderer]` of the portable config selects the
+  AMD iGPU (back up / restore the config). Neither GPU has VK_EXT_fragment_shader_interlock, so PICA
+  shadow rendering is not emulated (OpenGL / software renderers do not start in this SDL build).
+- Heredocs with long bodies fail in the Bash tool ("unexpected EOF"): write files with the Write tool.

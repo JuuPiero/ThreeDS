@@ -105,8 +105,19 @@ Hoặc dùng `examples/common.mk`: Makefile của ứng dụng chỉ cần
 | `mixer.addEventListener('finished', fn)` | `mixer.onFinished = [](AnimationAction&, int dir) {...}`; `onLoop` |
 | `raycaster.setFromCamera(pointer, camera)` | giống hệt; `Raycaster::screenToNDC(px, py, 320, 240)` cho màn cảm ứng |
 | `intersectObject(obj, true)` | trả về `std::vector<Intersection>` (`object` là con trỏ thường) |
-| `new THREE.ShaderMaterial({vertexShader, fragmentShader, uniforms})` | `ShaderMaterial`: `vertexShader`/`fragmentShader` là chuỗi GLSL ES 1.00 (biên dịch sẵn lúc build, xem bên dưới), hoặc `vertexShaderBinary` (picasso `.shbin`) + `combiners` (tầng TEV); `uniforms["time"] = 1.0f` |
+| `new THREE.ShaderMaterial({vertexShader, fragmentShader, uniforms, defines})` | `ShaderMaterial`: chuỗi GLSL, ThreeDS thêm prefix của three.js (`projectionMatrix`, `modelViewMatrix`, `position`, `uv`...) và giải `#include <chunk>`; `RawShaderMaterial` không có prefix; `uniforms["time"] = 1.0f`, `uniforms["map"] = texture`, `defines["X"] = "1"`, `glslVersion = "300 es"` (biên dịch sẵn lúc build, xem bên dưới); hoặc `vertexShaderBinary` (picasso `.shbin`) + `combiners` (tầng TEV) |
 | `scene.background = new Color()` / texture | `scene->setBackground(Color)` / `setBackground(texture)` |
+| `scene.background = cubeTexture` / texture `EquirectangularReflectionMapping`, `scene.environment`, `backgroundRotation` | giống hệt (`setBackground(cube)`): vẽ sky box; texture equirect được đổi sang cube một lần |
+| `new THREE.CubeTextureLoader().load([px, nx, py, ny, pz, nz])` | `CubeTextureLoader().load({"px.png", ...})` → `Ptr<CubeTexture>`; `CubeTexture::fromEquirectangular(image, size)` |
+| `material.envMap`, `envMapRotation`, `combine`, `reflectivity`, `envMapIntensity` | giống hệt (Basic / Lambert / Phong: Multiply / Mix / Add; Standard: phản xạ cộng thêm theo metalness / roughness) |
+| `material.normalMap`, `normalScale`, `bumpMap`, `bumpScale`, `geometry.computeTangents()` | giống hệt (bump mapping của fragment lighting PICA; tangent tự tính nếu thiếu) |
+| `renderer.shadowMap.enabled`, `light.castShadow`, `mesh.castShadow/receiveShadow`, `light.shadow.camera/mapSize/bias` | giống hệt (`light->shadow` là `Ptr<LightShadow>`); thêm `shadowMap.type = PlanarShadowMap` (bóng phẳng, dự phòng) |
+| `new THREE.LineDashedMaterial({dashSize, gapSize, scale})` + `line.computeLineDistances()` | `LineDashedMaterial::create(color, dash, gap)` + `line->computeLineDistances()`; `EdgesGeometry::create(*geo)` |
+| `mesh.morphTargetInfluences`, `morphTargetDictionary`, `geometry.morphAttributes` | giống hệt (trộn trên CPU); glTF `targets` / `weights` + animation `weights` |
+| `new THREE.LOD()` + `addLevel(obj, distance)` | `LOD::create()` + `addLevel(obj, distance, hysteresis)` |
+| `SkeletonUtils.clone(gltf.scene)` | `SkeletonUtils::clone(*gltf.scene)` |
+| `renderer.toneMapping = THREE.ACESFilmicToneMapping`, `toneMappingExposure` | giống hệt (đường cong xấp xỉ bằng 2 tầng combiner, xem dưới) |
+| `new EffectComposer(renderer)` + `RenderPass`, `OutputPass`, `UnrealBloomPass`, `ShaderPass(VignetteShader)` | `EffectComposer composer(renderer)` + `RenderPass`, `OutputPass`, `BloomPass`, `VignettePass`, `CopyPass` (`std::make_shared<...>`) |
 | `scene.fog = new THREE.Fog(c, near, far)` / `FogExp2` | `Fog::create(c, near, far)` / `FogExp2::create(c, density)` |
 | `new THREE.CanvasTexture(canvas)` | `CanvasTexture::create(w, h)` + `getContext()` (`Canvas2D`: `fillRect`, `fillText` font 8×8, `line`, `fillCircle`) |
 
@@ -117,20 +128,22 @@ Hoặc dùng `examples/common.mk`: Makefile của ứng dụng chỉ cần
 - **core/**: `Object3D` (+ `Layers`, `Group`), `BufferAttribute` (+ `Float32/Uint16/Uint32/Uint8BufferAttribute`),
   `BufferGeometry`, `Raycaster` (+ `Intersection`), `Clock`.
 - **objects/**: `Mesh`, `InstancedMesh`, `SkinnedMesh`, `Skeleton`, `Bone`, `Points`, `Line`,
-  `LineSegments`, `LineLoop`, `Sprite`.
+  `LineSegments`, `LineLoop`, `Sprite`, `LOD`.
 - **cameras/**: `PerspectiveCamera`, `OrthographicCamera`, `StereoCamera`.
-- **lights/**: `AmbientLight`, `HemisphereLight`, `DirectionalLight`, `PointLight`, `SpotLight`.
+- **lights/**: `AmbientLight`, `HemisphereLight`, `DirectionalLight`, `PointLight`, `SpotLight`, `LightShadow`.
 - **materials/**: `MeshBasicMaterial`, `MeshLambertMaterial`, `MeshPhongMaterial`, `MeshToonMaterial`,
   `MeshStandardMaterial`, `MeshPhysicalMaterial`, `MeshNormalMaterial`, `SpriteMaterial`,
-  `PointsMaterial`, `LineBasicMaterial`, `ShaderMaterial`, `RawShaderMaterial`.
+  `PointsMaterial`, `LineBasicMaterial`, `LineDashedMaterial`, `ShaderMaterial`, `RawShaderMaterial` (+ `ShaderLib`).
 - **geometries/**: `Box`, `Plane`, `Sphere`, `Cylinder`, `Cone`, `Torus`, `TorusKnot`, `Circle`, `Ring`,
-  `Icosahedron`, `Octahedron`, `Tetrahedron`, `Polyhedron`, `WireframeGeometry` (cùng thứ tự đỉnh /
-  index / group / uv như three.js).
-- **textures/**: `Texture`, `DataTexture`, `CanvasTexture` (+ `Canvas2D`, `ImageUtils`).
-- **loaders/**: `TextureLoader`, `GLTFLoader`, `ImageLoader`, `FileLoader`.
+  `Icosahedron`, `Octahedron`, `Tetrahedron`, `Polyhedron`, `WireframeGeometry`, `EdgesGeometry` (cùng thứ
+  tự đỉnh / index / group / uv như three.js).
+- **textures/**: `Texture`, `DataTexture`, `CanvasTexture` (+ `Canvas2D`, `ImageUtils`), `CubeTexture`.
+- **loaders/**: `TextureLoader`, `CubeTextureLoader`, `GLTFLoader`, `ImageLoader`, `FileLoader`.
 - **animation/**: `AnimationClip`, `KeyframeTrack` (`Number/Vector/Quaternion/Color/BooleanKeyframeTrack`),
   `AnimationMixer`, `AnimationAction`, `PropertyBinding`, `PropertyMixer`.
-- **scenes/**: `Scene`, `Fog`, `FogExp2`. **renderers/**: `Renderer`, `RenderTarget`. **extras/**: `Json`.
+- **scenes/**: `Scene`, `Fog`, `FogExp2`. **renderers/**: `Renderer`, `RenderTarget`. **extras/**: `Json`,
+  `SkeletonUtils`, `RenderUtils` (hàm thuần của renderer). **postprocessing/**: `EffectComposer`, `Pass`,
+  `FullScreenQuad`, `RenderPass`, `CopyPass`, `OutputPass`, `VignettePass`, `BloomPass`.
 
 ## Khác biệt với three.js khi viết bằng C++
 
@@ -176,14 +189,31 @@ Custom + `blendSrc/Dst/Equation`), `premultipliedAlpha`, `vertexColors`, `fog`, 
   (`rotation`, `sizeAttenuation`), `PointsMaterial` (`size`, `sizeAttenuation`), `LineBasicMaterial`
   (`linewidth` tính bằng pixel — vẽ được nét dày hơn 1 pixel, khác WebGL).
 - `ShaderMaterial` / `RawShaderMaterial` bằng **GLSL** như three.js: `vertexShader` / `fragmentShader`
-  là chuỗi GLSL ES 1.00 (trình biên dịch GLSL → PICA / TEV của Opengl3DS, giới hạn của fragment
-  shader xem README của Opengl3DS). Đặt `source/shaders/<tên>.vert` + `<tên>.frag` trong ví dụ:
-  `examples/common.mk` gọi `glsl2pica --bake` lúc build, sinh `baked_shaders.c/.h` với chuỗi nguồn
-  `<tên>_vert` / `<tên>_frag` và chương trình đã biên dịch, khóa theo hash của nguồn. Lúc chạy,
-  Opengl3DS tra hash trước; chỉ khi không có (nguồn bị sửa, ghép chuỗi lúc chạy) mới biên dịch tại
-  chỗ (cần bản lib đầy đủ; `libopengl3ds_noglsl.a` nhỏ hơn ~150 KB nhưng chỉ chạy shader đã bake).
-  `gl3dsGetStats()` cho biết số chương trình bake / biên dịch lúc chạy (ví dụ `glsl_shader`).
-  Uniform dựng sẵn giống phần dưới (projection GLSL không cần sửa tay, trình biên dịch tự sửa clip space).
+  là chuỗi GLSL ES 1.00 / 3.00 (trình biên dịch GLSL → PICA / TEV của Opengl3DS, giới hạn của fragment
+  shader xem README của Opengl3DS).
+  - `ShaderMaterial` được thêm **prefix của three.js**: vertex có `modelMatrix`, `modelViewMatrix`,
+    `projectionMatrix`, `viewMatrix`, `normalMatrix`, `cameraPosition`, `isOrthographic`, thuộc tính
+    `position`, `normal`, `uv`; fragment có `viewMatrix`, `cameraPosition`, `isOrthographic`
+    (uniform / thuộc tính không dùng không tốn thanh ghi). `RawShaderMaterial` không có prefix.
+  - `#include <chunk>` được giải như three.js với tập chunk hợp với PICA: `common`, `uv_pars_*` /
+    `uv_vertex`, `color_*`, `normal_pars_*`, `begin_vertex`, `beginnormal_vertex`,
+    `defaultnormal_vertex`, `project_vertex`, `worldpos_vertex`, `map_*`, `alphamap_*`, `alphatest_*`
+    (→ alpha test), `opaque_fragment`, `premultiplied_alpha_fragment`; `fog_*` (bộ fog PICA làm,
+    theo `material.fog`), `tonemapping_*`, `colorspace_*`, `dithering_*`, `logdepthbuf_*`,
+    `clipping_planes_*` là rỗng. Chunk cần phép toán theo pixel (`lights_*`, `envmap_*`,
+    `normal_fragment_*`, `shadowmap_*`, `skinning_*`, `morphtarget_*`...) báo lỗi rõ ràng kèm cách
+    thay thế (ví dụ `lights = true` + `gl3ds_FragmentPrimaryColor`).
+  - `defines` (`#define TÊN giá_trị`), `glslVersion = "300 es"` (hoặc dòng `#version` trong nguồn),
+    uniform kiểu texture (`uniforms["map"] = texture`, gắn vào unit trống; `samplerCube` vào unit 0),
+    `bool`; `lights = true` dùng vật liệu trắng + uniform `shininess`.
+  - **Biên dịch sẵn lúc build**: đặt `source/shaders/<tên>.vert` + `<tên>.frag` (ShaderMaterial) hoặc
+    `<tên>.raw.vert` + `<tên>.raw.frag` (RawShaderMaterial) trong ví dụ: `examples/common.mk` chạy
+    `tools/bin/threeds-glsl` (dựng văn bản cuối cùng giống hệt renderer: prefix + chunk) rồi
+    `glsl2pica --bake`; `shader_sources.h` khai báo nguồn như đã viết (`<tên>_vert` / `<tên>_frag`).
+    Lúc chạy, Opengl3DS tra hash của văn bản cuối; chỉ khi không có (nguồn bị sửa, `defines` khác,
+    ghép chuỗi lúc chạy) mới biên dịch tại chỗ (cần bản lib đầy đủ; `libopengl3ds_noglsl.a` nhỏ hơn
+    ~150 KB nhưng chỉ chạy shader đã bake). `gl3dsGetStats()` cho biết số chương trình bake / biên
+    dịch lúc chạy (ví dụ `glsl_shader`, `shader_chunks`).
 - `ShaderMaterial` / `RawShaderMaterial` kiểu cũ: vertex shader picasso + tầng combiner, uniform theo tên,
   uniform dựng sẵn `projectionMatrix` (đã sửa clip space PICA), `modelViewMatrix`, `modelMatrix`,
   `viewMatrix`, `normalMatrix`, `cameraPosition`; thuộc tính theo tên `position`, `normal`, `uv`,
@@ -241,31 +271,97 @@ nhiều primitive → Group), vật liệu PBR → `MeshStandardMaterial`, `KHR_
 `KHR_materials_emissive_strength`, `KHR_texture_transform`, alphaMode OPAQUE / MASK / BLEND,
 doubleSided, sampler, cây node (tên duy nhất đã làm sạch như three.js), skin (Bone cho các khớp),
 animation (STEP / LINEAR / CUBICSPLINE), camera, `KHR_lights_punctual`, extras → `userData`, accessor
-thưa (sparse). Ảnh lớn được thu nhỏ theo `maxTextureSize` (mặc định 512) để tiết kiệm RAM.
+thưa (sparse), **morph target** (`targets` POSITION / NORMAL, `weights` của mesh / node,
+`extras.targetNames`, animation `weights`). Ảnh lớn được thu nhỏ theo `maxTextureSize` (mặc định 512)
+để tiết kiệm RAM.
+
+### Thêm trong v2
+
+**Environment map** (`examples/envmap`): `CubeTexture` (6 ảnh +x −x +y −y +z −z, lấy mẫu với x đảo
+như three.js), `CubeTextureLoader`, `CubeTexture::fromEquirectangular`; texture có
+`mapping = EquirectangularReflectionMapping` được đổi sang cube một lần. `envMap`, `envMapRotation`,
+`combine` (Multiply / Mix / Add), `reflectivity` trên Basic / Lambert / Phong; Standard / Physical cộng
+phản xạ `env × mix(0.04, color, metalness) × (1 − roughness)² × envMapIntensity` (không làm mờ theo
+roughness — PICA không có PMREM), mặc định lấy `scene.environment` (+ `environmentIntensity`,
+`environmentRotation`). Cube map nằm ở unit 0 của PICA (unit duy nhất có cube map), vector phản xạ
+tính theo đỉnh bằng texgen `GL_REFLECTION_MAP`. `scene.background` là cube / equirect → sky box
+(`backgroundRotation`, `backgroundIntensity`).
+
+**Normal map / bump map** (`examples/normal_map`): `normalMap` (+ `normalScale`, đổi trên CPU khi ảnh
+còn trong bộ nhớ), `bumpMap` + `bumpScale` (bản đồ độ cao được đổi thành normal map trên CPU — xấp xỉ
+bump mapping bằng đạo hàm màn hình của three.js), `BufferGeometry::computeTangents()` (port three.js;
+renderer tự gọi nếu thiếu `tangent`). Dùng bump mapping của fragment lighting PICA: mỗi đỉnh có
+quaternion khung tiếp tuyến (tính trên CPU, nhân đôi đỉnh khi dấu quaternion trong một tam giác
+ngược nhau), một vertex shader picasso của thư viện quay nó theo modelview.
+
+**Bóng** (`examples/shadows`): `renderer.shadowMap.enabled`, `castShadow` / `receiveShadow`,
+`DirectionalLight` / `SpotLight` với `light->shadow` (`camera`, `mapSize`, `bias`, `focus`,
+`autoUpdate` / `needsUpdate`).
+- Kiểu mặc định (`PCFShadowMap`): **shadow map của PICA** — depth texture vẽ từ camera của đèn một lần
+  mỗi frame (vật đổ bóng vẽ mặt sau như `shadowSide` của three.js), vật nhận bóng tra trên unit 0
+  (texgen eye-linear + ma trận bóng; đèn spot dùng độ sâu tuyến tính và phép chia theo pixel), đèn
+  được làm tối bởi bộ fragment lighting (ánh sáng ambient giữ nguyên). Một shadow map cho mỗi lần vẽ
+  (unit 0, thay cho envMap). **Chưa kiểm tra được**: Citra trên máy thử không ghi shadow map của PICA
+  (cần `VK_EXT_fragment_shader_interlock`, không có trên cả hai GPU) — chỉ xác nhận được là đèn bị
+  làm tối theo kết quả tra (đúng đèn, đúng vật nhận bóng). Cần kiểm tra trên máy thật.
+- `shadowMap.type = PlanarShadowMap` (mở rộng của ThreeDS, **đã kiểm tra**): vật đổ bóng được ép
+  xuống mặt phẳng `shadowMap.plane` (mặc định y = 0) từ mỗi đèn đổ bóng (kể cả PointLight), pha tối
+  với `planarOpacity × shadow.intensity` chỉ ở nơi có vật `receiveShadow` (stencil, không tối hai lần).
+
+**Điểm / đường**: `LineDashedMaterial` (`dashSize`, `gapSize`, `scale`) + `computeLineDistances()`
+(Line / LineSegments / LineLoop), `EdgesGeometry`; `PointsMaterial` (`size`, `sizeAttenuation`, `map`),
+`LineBasicMaterial` (`linewidth`). Vẫn mở rộng thành quad trên CPU (Opengl3DS cũng mở rộng
+`GL_POINTS` / `GL_LINES` trên CPU nên chuyển sang không lợi gì) — `examples/lines_points`.
+
+**Morph target, LOD, SkeletonUtils** (`examples/morph_lod`): `geometry.morphAttributes` (position /
+normal, `morphTargetsRelative`), `mesh.morphTargetInfluences` / `morphTargetDictionary` /
+`updateMorphTargets()`, trộn trên CPU chỉ khi trọng số đổi (cả trước skinning, đổ bóng, raycast),
+animation `morphTargetInfluences` (cả mảng hoặc `[tên]`); `LOD` (`addLevel` có hysteresis,
+`getCurrentLevel`, renderer gọi `update(camera)`); `SkeletonUtils::clone` (bản sao có xương riêng).
+
+**Tone mapping** (`renderer.toneMapping`, `toneMappingExposure`): Linear (chính xác: nhân exposure),
+Reinhard, Cineon, ACESFilmic, Neutral (AgX dùng đường ACES). Đường cong được xấp xỉ bằng
+`a·y + b·y²` (bình phương tối thiểu trên [0, 1], sai số < 0.09) trên 2 tầng combiner, cho vật liệu
+dựng sẵn có `toneMapped = true` khi vẽ ra màn hình (không vẽ vào render target, như three.js). Không có
+color management (`outputColorSpace` chỉ để tương thích).
+
+**Post-processing** (`examples/postprocessing`): `EffectComposer` (hai render target lũy thừa 2 chứa
+ảnh cỡ màn hình), `RenderPass`, `CopyPass`, `OutputPass` (tone mapping), `VignettePass` (công thức
+VignetteShader), `BloomPass` (lọc vùng sáng ở 1/4 kích thước, blur tách 3 điểm, cộng lại), `Pass` /
+`FullScreenQuad` để tự viết pass bằng `ShaderMaterial` + combiner.
 
 ## Giới hạn của PICA
 
-- **Không có shadow map**: PICA có shadow texture nhưng Opengl3DS chưa có depth texture;
-  `castShadow` / `receiveShadow` / `light.shadow` chỉ để tương thích mã nguồn.
-- **Không có cube map / envMap / reflection**, không có normal map / bump map (PICA có bump mapping
-  trong fragment lighting — việc còn lại), không có morph target (bị bỏ qua khi tải glTF).
-- **Tối đa 3 texture mỗi vật liệu** (PICA có 3 unit): theo thứ tự `map`, rồi `specularMap` (Phong) /
-  `emissiveMap` / `aoMap` (chỉ MeshBasicMaterial), `alphaMap`; texture thừa bị bỏ qua. `lightMap` và
-  `normalMap` chưa được dùng.
+- **Shadow map của PICA chưa kiểm tra được trong Citra** (xem trên); một shadow map mỗi lần vẽ, không
+  có PCF / bóng mềm (`radius`, `normalBias`, `shadow.intensity` bị bỏ qua), PointLight không có shadow
+  map (dùng `PlanarShadowMap`). Bóng phẳng chỉ rơi trên một mặt phẳng.
+- **Unit 0 dùng chung**: cube map (envMap) và shadow map chỉ có ở unit 0 — vật nhận bóng thì bỏ
+  envMap. Phản xạ tính theo đỉnh (không theo pixel, không theo normal map), không có khúc xạ
+  (`CubeRefractionMapping` vẽ như phản xạ), không làm mờ theo roughness.
+- **Normal map**: không cho SkinnedMesh / InstancedMesh / mesh đang morph (vẽ không có bump);
+  handedness `w` của tangent không biểu diễn được bằng quaternion (vùng uv lật ngược bị đảo kênh xanh);
+  `normalScale` cần ảnh còn trên CPU.
+- **Tối đa 3 texture mỗi vật liệu** (PICA có 3 unit): envMap / shadow map (unit 0), `map`, rồi
+  `specularMap` / `emissiveMap` / `aoMap` (chỉ Basic), normal map, `alphaMap`; texture thừa bị bỏ qua.
+  `lightMap` chưa được dùng. **Tối đa 6 tầng combiner**: map + specular + emissive + env + tone mapping
+  có thể vượt — tầng cuối bị bỏ (in cảnh báo một lần).
 - **8 đèn mỗi lần vẽ** (xem trên); màu đèn / vật liệu bị kẹp vào [0, 1] (thanh ghi 8 bit), nên ánh
   sáng mạnh hơn bão hòa sớm hơn three.js; `shininess` tối đa 128.
+- **Tone mapping** chỉ áp lên giá trị đã bị kẹp ở 1 (vùng sáng > 1 không được nén lại như three.js);
+  đường cong là xấp xỉ bậc 2; dải 8 bit có thể thấy vệt (banding).
 - **Không có điểm / đường thẳng phần cứng**: Points, Line và wireframe được mở rộng thành tam giác
   trên CPU mỗi frame (tốn CPU với hàng nghìn phần tử).
 - **Texture**: lũy thừa 2 từ 8 tới 1024 (ảnh khác được co giãn), không có anisotropic filtering.
-  Render target: lũy thừa 2, không MSAA, không depth texture.
-- **Skinning trên CPU** (4 ảnh hưởng mỗi đỉnh, pha trộn ma trận, pháp tuyến cũng được skin): PICA
-  chỉ có 96 thanh ghi uniform float — đủ cho ~25 xương dạng 3×4 nhưng vertex shader skinning còn
-  phải tự tính quaternion pháp tuyến cho fragment lighting; skinning CPU giữ được pipeline cố
+  Render target: lũy thừa 2, không MSAA.
+- **Skinning và morph trên CPU** (4 ảnh hưởng mỗi đỉnh, pha trộn ma trận, pháp tuyến cũng được skin):
+  PICA chỉ có 96 thanh ghi uniform float — đủ cho ~25 xương dạng 3×4 nhưng vertex shader skinning
+  còn phải tự tính quaternion pháp tuyến cho fragment lighting; skinning CPU giữ được pipeline cố
   định, số xương tùy ý, và chỉ chạy cho vật nhìn thấy (một lần mỗi frame kể cả khi vẽ 3D hai mắt).
 - **Fragment shader GLSL bị giới hạn bởi phần cứng**: được dịch thành tối đa 6 tầng combiner (TEV),
   không có phép toán tùy ý theo pixel (tọa độ texture phải là varying, không vòng lặp phụ thuộc
   pixel...); vertex shader tối đa 512 lệnh PICA. Shader vượt giới hạn báo lỗi rõ ràng lúc build.
-- Không có tone mapping, color management, logarithmic depth, clipping planes, LOD, morph.
+- Không có color management, logarithmic depth, clipping planes. Post-processing không hỗ trợ 3D
+  lập thể.
 
 ## Ví dụ
 
@@ -281,23 +377,37 @@ Mỗi thư mục trong `examples/` build ra một `.3dsx`; ảnh chụp từ Cit
 | `stereo` | StereoCamera + thanh trượt 3D: vật trước mặt phẳng hội tụ nổi ra, vật sau lùi vào. | `screenshots/stereo.png` (Citra side-by-side) |
 | `instancing_points` | 900 hộp InstancedMesh tĩnh (một lệnh vẽ) + 24 cầu động (vẽ từng instance), 2000 điểm thiên hà màu theo đỉnh, trục LineSegments, quỹ đạo LineLoop, wireframe. | `screenshots/instancing_points.png` |
 | `toon_shader` | MeshToonMaterial (gradient 3 tông / mặc định), ShaderMaterial picasso (sóng + combiner), MeshNormalMaterial, Phong để so sánh. | `screenshots/toon_shader.png` |
-| `glsl_shader` | ShaderMaterial GLSL: mặt biển (sóng trong vertex shader, texture + màu theo độ cao) và cầu rim light bake sẵn lúc build; hộp xoắn dùng cùng shader thêm `#define TWIST 2.5` lúc chạy → biên dịch tại chỗ; log debug in `programs baked 2, compiled at run time 1`. | `screenshots/glsl_shader.png` |
+| `glsl_shader` | ShaderMaterial GLSL (prefix three.js) + RawShaderMaterial (`rim.raw.*`): mặt biển (sóng trong vertex shader, texture + màu theo độ cao) và cầu rim light bake sẵn lúc build; hộp xoắn dùng cùng shader thêm `#define TWIST 2.5` lúc chạy → biên dịch tại chỗ; log debug in `programs baked 2, compiled at run time 1`. | `screenshots/glsl_shader.png` |
 | `many_lights` | 16 đèn điểm trên lưới ô: mỗi ô dùng 8 đèn gần nhất. | `screenshots/many_lights.png` |
+| `envmap` | Sky box từ `CubeTextureLoader` (6 PNG trong romfs; mặt trời vàng ở +X, dải xanh ở +Z, hộp đánh dấu cùng hướng), cầu chrome (Basic), Phong Multiply 0.5, Lambert Mix, Phong Add, knot vàng Standard dùng `scene.environment`; màn dưới: ảnh equirect làm nền + envMap. | `screenshots/envmap.png` |
+| `normal_map` | Ba khối: normalMap (Phong), bumpMap (Standard), không map; màn dưới: mặt phẳng bricks + normal map dưới đèn điểm, cầu `normalScale` 1.5. | `screenshots/normal_map.png` |
+| `shadows` | Màn trên `PlanarShadowMap` (bóng của mặt trời + đèn spot), màn dưới shadow map PICA (chưa kiểm tra được trong Citra: mọi vật nhận bóng bị coi là trong bóng của mặt trời). | `screenshots/shadows.png` |
+| `shader_chunks` | ShaderMaterial từ chunk (sóng, alpha test, fog, `cameraPosition`, uniform texture), GLSL có fragment lighting (`lights = true`), RawShaderMaterial GLSL 3.00, `defines` biên dịch lúc chạy; log `baked=3 compiled=1` và thông báo lỗi của chunk không hỗ trợ. | `screenshots/shader_chunks.png` |
+| `lines_points` | Hộp `EdgesGeometry` nét đứt, xoắn ốc nét đứt màu theo đỉnh, LineLoop dày, điểm phát sáng có `sizeAttenuation`; màn dưới (trực giao) điểm kích thước pixel, hình vuông và sóng nét đứt. | `screenshots/lines_points.png` |
+| `morph_lod` | Cầu 2 morph target ("spikes", "squash") chạy bằng AnimationMixer, hàng LOD đổi mức theo khoảng cách camera; màn dưới: 3 con cáo `SkeletonUtils::clone` mỗi con một clip. | `screenshots/morph_lod.png` |
+| `postprocessing` | EffectComposer: RenderPass → BloomPass → VignettePass → OutputPass (ACES); màn dưới: trái không / phải có tone mapping trực tiếp. | `screenshots/postprocessing.png` |
 
 Tài nguyên mẫu: `assets/textures` (sinh bằng `tools/mkassets.cpp` + `tex3ds`, không dùng ảnh của
 bên thứ ba), `assets/models` (xem `assets/models/CREDITS.md`: Fox — CC0 / CC BY 4.0).
 
 ## Kiểm thử
 
-- `make tests`: 34 test trên máy tính (toán học, scene graph và dirty flag, bộ sinh hình học so với
+- `make tests`: 50 test trên máy tính (toán học, scene graph và dirty flag, bộ sinh hình học so với
   số đỉnh / index của three.js, camera và StereoCamera, BufferAttribute, JSON, giải mã PNG, glTF
   nhúng base64, tải Fox.glb + skinning + raycast, tentacle.glb, nội suy / vòng lặp / sự kiện /
   cross-fade / additive / cubic spline của AnimationMixer, skinning CPU, Raycaster cho mọi loại
-  đối tượng).
+  đối tượng; v2: cube từ equirect, khung tiếp tuyến / `computeTangents` / dấu quaternion, bump →
+  normal, ma trận bóng đèn hướng / spot / phẳng, prefix + chunk của ShaderLib, khoảng cách đường +
+  EdgesGeometry, morph target (CPU, glTF, animation), LOD, `SkeletonUtils::clone`, độ khớp của đường
+  cong tone mapping).
 - Giả lập: `tools/shot.sh <ví-dụ> [giây]` chạy `examples/<ví-dụ>/<ví-dụ>.3dsx` trong Citra bản
   portable (đường dẫn `citra.exe` trong `tools/local.env`, renderer Vulkan) và lưu
   `screenshots/<ví-dụ>.png` + log; `tools/crop.ps1` phóng to một vùng ảnh.
-- Citra không kiểm tra được: thời gian chạy thật trên ARM11 (thời gian đo trong Citra không có ý
+  Nếu Citra chết với `vk::OutOfDeviceMemoryError` trên GPU NVIDIA (heap BAR bị ứng dụng khác chiếm),
+  thêm `physical_device = 1` (GPU AMD tích hợp) vào `[Renderer]` của bản portable rồi bỏ sau khi chụp.
+- Citra không kiểm tra được: **shadow map của PICA** (Citra Vulkan cần
+  `VK_EXT_fragment_shader_interlock`; GPU NVIDIA bị đưa vào danh sách đen, GPU AMD không có), thời
+  gian chạy thật trên ARM11 (thời gian đo trong Citra không có ý
   nghĩa), hiển thị 3D thật (chỉ xem được side-by-side), cảm ứng thật (ví dụ picking dùng ngón tay
   demo), giới hạn bộ nhớ thật.
 
@@ -315,13 +425,19 @@ bên thứ ba), `assets/models` (xem `assets/models/CREDITS.md`: Fox — CC0 / C
   qua trọng số 0), chỉ cho SkinnedMesh nhìn thấy, một lần mỗi frame.
 - `RendererParameters::vertexRingSize`: tăng nếu vẽ nhiều điểm / đường / mesh skin (dữ liệu CPU đi
   qua ring của Opengl3DS mỗi frame).
+- v2: buffer normal map (quaternion khung tiếp tuyến) dựng một lần cho mỗi phiên bản geometry; morph
+  target chỉ trộn lại khi trọng số đổi; shadow map vẽ lại các vật đổ bóng một lần mỗi frame cho mỗi
+  đèn (`shadow.autoUpdate = false` + `needsUpdate` cho cảnh tĩnh); bóng phẳng ép đỉnh trên CPU mỗi
+  frame (vertex ring); environment map, tone mapping là tầng combiner (không tốn thêm lệnh vẽ);
+  EffectComposer: mỗi pass một lệnh vẽ toàn màn hình, BloomPass 2 + 2×iterations lượt ở 1/4 kích
+  thước, hai render target 512×256 (~1.5 MB VRAM cả depth).
 
 ## Việc còn lại
 
-- Shadow map (cần depth texture trong Opengl3DS), cube map / envMap, normal map (bump mapping của
-  PICA), morph target, `SkeletonUtils.clone`, LOD.
-- Opengl3DS v2 đã có cube map, depth texture / shadow map, texgen: còn phải nối vào `envMap`,
-  `castShadow` / `receiveShadow` của ThreeDS.
+- Kiểm tra shadow map của PICA trên máy thật (hoặc một bản Citra có fragment shader interlock); bóng
+  mềm (PICA có ô "penumbra" trong shadow texture), nhiều shadow map (nhiều lượt vẽ).
+- Normal map cho SkinnedMesh (skin cả tangent), phản xạ theo pixel trong giới hạn của PICA.
+- Color management (sRGB ↔ linear) — đường cong mã hóa sRGB không xấp xỉ tốt bằng 2 tầng combiner.
 - Skinning bằng vertex shader cho mô hình ít xương (tùy chọn).
 - Kiểm tra và đo trên máy 3DS thật.
 
