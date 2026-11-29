@@ -78,6 +78,7 @@ public:
     Json userData;
     VersionFlag needsUpdate;
     uint32_t version() const { return needsUpdate.value; }
+    std::shared_ptr<void> renderData_;  // renderer-private (programs, caches)
 
     // Base color and color map: present on every built-in material (three.js has them on most).
     Color color{1, 1, 1};
@@ -302,26 +303,33 @@ struct CombinerStage {
     }
 };
 
-// A picasso vertex shader (+ optional geometry shader) and combiner stages. Built-in uniforms
-// set when the shader declares them (.fvec): projectionMatrix (PICA clip fix applied),
-// modelViewMatrix, modelMatrix, viewMatrix, normalMatrix (3 rows), cameraPosition.
-// Attributes bound by name (.in): position, normal, uv, uv1, color, skinIndex, skinWeight.
+// A vertex shader + fragment stage with uniforms by name (three.js ShaderMaterial).
+//  - vertexShader / fragmentShader: GLSL ES sources, compiled through glShaderSource /
+//    glCompileShader when Opengl3DS has a GLSL compiler (not yet: see README); until then
+//  - vertexShaderBinary: a picasso .shbin (the backend available today), and
+//  - combiners: PICA texture combiner stages standing in for the fragment shader.
+// Built-in uniforms set when the shader declares them: projectionMatrix (PICA clip fix applied),
+// modelViewMatrix, modelMatrix, viewMatrix, normalMatrix (3 rows), cameraPosition. Uniforms are
+// bound by name (glGetUniformLocation). Attributes by name: position, normal, uv, uv1, color,
+// skinIndex, skinWeight.
 class ShaderMaterial : public Material {
 public:
     ShaderMaterial() : Material(MaterialType::Shader) {}
-    ShaderMaterial(const void* shbin, size_t size) : ShaderMaterial() { setVertexShader(shbin, size); }
+    ShaderMaterial(const void* shbin, size_t size) : ShaderMaterial() { setVertexShaderBinary(shbin, size); }
     static Ptr<ShaderMaterial> create(const void* shbin = nullptr, size_t size = 0) { return std::make_shared<ShaderMaterial>(shbin, size); }
 
-    void setVertexShader(const void* shbin, size_t size, int entry = 0) {
-        vertexShader.assign((const uint8_t*)shbin, (const uint8_t*)shbin + size);
-        vertexEntry = entry;
+    void setVertexShaderBinary(const void* shbin, size_t size, int entry = 0) {
+        if (shbin) vertexShaderBinary.assign((const uint8_t*)shbin, (const uint8_t*)shbin + size);
+        vertexShaderEntry = entry;
         needsUpdate = true;
     }
-    std::vector<uint8_t> vertexShader;   // .shbin bytes
-    int vertexEntry = 0;                 // DVLE index (several shaders in one shbin)
-    std::vector<uint8_t> geometryShader; // optional .shbin with a geometry shader
-    int geometryEntry = 1;
-    int geometryStride = 0;              // see gl3dsProgramGeometryStride
+    std::string vertexShader;               // GLSL ES source (future Opengl3DS GLSL compiler)
+    std::string fragmentShader;             // GLSL ES source (future; mapped onto the combiners)
+    std::vector<uint8_t> vertexShaderBinary;// picasso .shbin bytes
+    int vertexShaderEntry = 0;              // DVLE index (several shaders in one shbin)
+    std::vector<uint8_t> geometryShaderBinary;  // optional .shbin with a geometry shader
+    int geometryShaderEntry = 1;
+    int geometryStride = 0;                 // see gl3dsProgramGeometryStride
     std::map<std::string, Uniform> uniforms;
     // Texture units 0..2 (combiner sources Texture0..2), sampled with the shader's texcoord0..2.
     Ptr<Texture> textures[3];
@@ -340,7 +348,7 @@ protected:
 class RawShaderMaterial : public ShaderMaterial {
 public:
     RawShaderMaterial() : ShaderMaterial(MaterialType::RawShader) {}
-    RawShaderMaterial(const void* shbin, size_t size) : RawShaderMaterial() { setVertexShader(shbin, size); }
+    RawShaderMaterial(const void* shbin, size_t size) : RawShaderMaterial() { setVertexShaderBinary(shbin, size); }
     Ptr<Material> clone() const override { return std::make_shared<RawShaderMaterial>(*this); }
 };
 

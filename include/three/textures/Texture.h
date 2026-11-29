@@ -84,6 +84,7 @@ public:
     mutable unsigned glTexture_ = 0;
     mutable uint32_t glVersion_ = 0xFFFFFFFFu;
     mutable uint32_t glParamsKey_ = 0;
+    mutable bool glMips_ = false;
     RenderTarget* renderTarget_ = nullptr;  // set for RenderTarget::texture (GPU-only texture)
     bool isRenderTargetTexture() const { return renderTarget_ != nullptr; }
 };

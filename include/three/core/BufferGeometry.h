@@ -39,6 +39,7 @@ public:
     DrawRange drawRange;
     Json userData;
     uint32_t version = 0;  // bumped when attributes / index are replaced
+    std::shared_ptr<void> renderData_;  // renderer-private (wireframe edges...)
 
     // Fast access to the attributes the renderer uses (kept in sync by setAttribute).
     BufferAttribute* position = nullptr;

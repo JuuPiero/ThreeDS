@@ -11,6 +11,7 @@ Material::Material(const Material& o) : Material(o.type) {
     unsigned keep = id;
     *this = o;
     id = keep;
+    renderData_.reset();
     needsUpdate = true;
 }
 
