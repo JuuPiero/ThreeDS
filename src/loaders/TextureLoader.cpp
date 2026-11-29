@@ -202,3 +202,33 @@ Ptr<Texture> TextureLoader::load(const std::string& url, std::function<void(Ptr<
 }
 
 }  // namespace three
+
+namespace three {
+
+Ptr<CubeTexture> CubeTextureLoader::load(const std::vector<std::string>& urls, std::function<void(Ptr<CubeTexture>)> onLoad,
+                                         std::function<void(const std::string&)> onError) {
+    auto cube = std::make_shared<CubeTexture>();
+    if (urls.size() != 6) {
+        if (onError) onError("CubeTextureLoader: 6 urls expected");
+        return cube;
+    }
+    std::vector<Image> faces(6);
+    for (int f = 0; f < 6; f++) {
+        std::string err;
+        if (!ImageLoader::load(path + urls[f], faces[f], &err)) {
+            if (onError) onError(err);
+            return cube;
+        }
+        if (f > 0 && (faces[f].width != faces[0].width || faces[f].height != faces[0].height)) {
+            if (onError) onError("CubeTextureLoader: faces of different sizes");
+            return cube;
+        }
+    }
+    cube->images = std::move(faces);
+    cube->name = urls[0];
+    cube->needsUpdate = true;
+    if (onLoad) onLoad(cube);
+    return cube;
+}
+
+}  // namespace three

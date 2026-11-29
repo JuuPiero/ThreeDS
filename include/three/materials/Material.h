@@ -17,6 +17,7 @@
 #include "../constants.h"
 #include "../extras/Json.h"
 #include "../math/Color.h"
+#include "../math/Euler.h"
 #include "../math/Matrix3.h"
 #include "../math/Matrix4.h"
 #include "../math/Vector2.h"
@@ -109,6 +110,13 @@ public:
     float aoMapIntensity = 1;
     Ptr<Texture> lightMap;
     float lightMapIntensity = 1;
+    // Environment map (CubeTexture / equirectangular texture converted to a cube): reflection
+    // through cube-map texgen on PICA unit 0 (per-vertex reflection vector).
+    Ptr<Texture> envMap;
+    Euler envMapRotation;
+    Combine combine = MultiplyOperation;
+    float reflectivity = 1;
+    float refractionRatio = 0.98f;   // ignored (refraction drawn as reflection)
     Ptr<Material> clone() const override { return std::make_shared<MeshBasicMaterial>(*this); }
 };
 
@@ -122,8 +130,21 @@ public:
     float aoMapIntensity = 1;
     Ptr<Texture> lightMap;
     float lightMapIntensity = 1;
-    Ptr<Texture> normalMap;      // ignored (see README: no tangent-space bump mapping yet)
+    // Tangent-space normal map: PICA fragment-lighting bump mapping (tangents from the
+    // geometry's `tangent` attribute or computeTangents()). normalScale: x / y > 0 (scales the
+    // map's xy on the CPU when the image is kept; see README).
+    Ptr<Texture> normalMap;
     Vector2 normalScale{1, 1};
+    // Height map converted to a normal map on the CPU (the texture must keep its image).
+    Ptr<Texture> bumpMap;
+    float bumpScale = 1;
+    // Environment map (see MeshBasicMaterial). MeshStandard uses envMapIntensity, roughness
+    // and metalness instead of combine / reflectivity.
+    Ptr<Texture> envMap;
+    Euler envMapRotation;
+    Combine combine = MultiplyOperation;
+    float reflectivity = 1;
+    float refractionRatio = 0.98f;
 
 protected:
     explicit MeshLitMaterial(MaterialType t) : Material(t) {}
@@ -168,7 +189,7 @@ public:
     float metalness = 0;
     Ptr<Texture> roughnessMap;   // ignored
     Ptr<Texture> metalnessMap;   // ignored
-    float envMapIntensity = 1;   // ignored (no environment maps)
+    float envMapIntensity = 1;   // envMap / scene.environment strength
     Ptr<Material> clone() const override { return std::make_shared<MeshStandardMaterial>(*this); }
 
 protected:

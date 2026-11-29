@@ -1,6 +1,9 @@
 // ThreeDS - BufferGeometry. Ported from three.js (src/core/BufferGeometry.js), Copyright
 // 2010-2026 three.js authors, MIT License.
 #include "three/core/BufferGeometry.h"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
 #include "three/core/Object3D.h"
 #include "three/math/Quaternion.h"
 
@@ -30,7 +33,7 @@ Ptr<BufferAttribute> BufferGeometry::getAttribute(const std::string& n) const {
 }
 
 void BufferGeometry::refreshSlots() {
-    position = normal = uv = uv1 = color = skinIndex = skinWeight = nullptr;
+    position = normal = uv = uv1 = color = skinIndex = skinWeight = tangent = nullptr;
     for (const auto& a : attributes_) {
         const std::string& n = a.first;
         BufferAttribute* p = a.second.get();
@@ -41,6 +44,7 @@ void BufferGeometry::refreshSlots() {
         else if (n == "color") color = p;
         else if (n == "skinIndex") skinIndex = p;
         else if (n == "skinWeight") skinWeight = p;
+        else if (n == "tangent") tangent = p;
     }
 }
 
@@ -256,6 +260,60 @@ void BufferGeometry::dispose() {
     };
     drop(index.get());
     for (auto& a : attributes_) drop(a.second.get());
+}
+
+// three.js BufferGeometry.computeTangents (Lengyel's method, Gram-Schmidt + handedness);
+// non-indexed geometries are handled as if indexed 0, 1, 2...
+void BufferGeometry::computeTangents() {
+    if (!position || !normal || !uv) return;
+    int n = position->count;
+    Ptr<BufferAttribute> t = getAttribute("tangent");
+    if (!t || t->count != n || t->itemSize != 4 || t->type != AttributeType::Float32) {
+        t = std::make_shared<Float32BufferAttribute>(n, 4);
+        setAttribute("tangent", t);
+    }
+    std::vector<Vector3> tan1((size_t)n), tan2((size_t)n);
+    int total = index ? index->count : n;
+    auto vid = [&](int j) { return index ? (int)index->getIndex(j) : j; };
+    std::vector<Group> gs = groups;
+    if (gs.empty()) gs.push_back(Group{0, total, 0});
+    for (const Group& g : gs) {
+        int end = std::min(total, g.start + g.count);
+        for (int j = g.start; j + 2 < end; j += 3) {
+            int a = vid(j), b = vid(j + 1), c = vid(j + 2);
+            Vector3 vA(position->getX(a), position->getY(a), position->getZ(a));
+            Vector3 vB(position->getX(b), position->getY(b), position->getZ(b));
+            Vector3 vC(position->getX(c), position->getY(c), position->getZ(c));
+            float uAx = uv->getX(a), uAy = uv->getY(a);
+            float uBx = uv->getX(b) - uAx, uBy = uv->getY(b) - uAy;
+            float uCx = uv->getX(c) - uAx, uCy = uv->getY(c) - uAy;
+            vB.sub(vA);
+            vC.sub(vA);
+            float d = uBx * uCy - uCx * uBy;
+            if (d == 0 || !std::isfinite(1.0f / d)) continue;
+            float r = 1.0f / d;
+            Vector3 sdir = (vB * uCy - vC * uBy) * r;
+            Vector3 tdir = (vC * uBx - vB * uCx) * r;
+            tan1[a].add(sdir); tan1[b].add(sdir); tan1[c].add(sdir);
+            tan2[a].add(tdir); tan2[b].add(tdir); tan2[c].add(tdir);
+        }
+    }
+    for (int v = 0; v < n; v++) {
+        Vector3 nv(normal->getX(v), normal->getY(v), normal->getZ(v));
+        const Vector3& tv = tan1[v];
+        Vector3 tmp = tv - nv * nv.dot(tv);
+        if (tmp.lengthSq() < 1e-20f) {
+            // no uv gradient here: any vector perpendicular to the normal
+            tmp = std::fabs(nv.x) < 0.9f ? Vector3(1, 0, 0) : Vector3(0, 1, 0);
+            tmp.sub(nv * nv.dot(tmp));
+        }
+        tmp.normalize();
+        Vector3 c;
+        c.crossVectors(nv, tv);
+        float w = c.dot(tan2[v]) < 0.0f ? -1.0f : 1.0f;
+        t->setXYZW(v, tmp.x, tmp.y, tmp.z, w);
+    }
+    t->needsUpdate = true;
 }
 
 }  // namespace three

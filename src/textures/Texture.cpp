@@ -250,3 +250,77 @@ void flipRows(Image& img) {
 }  // namespace ImageUtils
 
 }  // namespace three
+
+namespace three {
+
+// ------------------------------------------------------------------------------- CubeTexture
+
+CubeTexture::CubeTexture() {
+    isCube_ = true;
+    mapping = CubeReflectionMapping;
+    flipY = false;
+    generateMipmaps = false;
+    minFilter = LinearFilter;
+}
+
+CubeTexture::CubeTexture(std::vector<Image> faces) : CubeTexture() {
+    images = std::move(faces);
+    if (!images.empty()) needsUpdate = true;
+}
+
+// GL cube face directions: face f, sc / tc in [-1, 1] (s right, t down the image rows)
+static void cubeFaceDirection(int f, float sc, float tc, float d[3]) {
+    switch (f) {
+        case 0: d[0] = 1; d[1] = -tc; d[2] = -sc; break;
+        case 1: d[0] = -1; d[1] = -tc; d[2] = sc; break;
+        case 2: d[0] = sc; d[1] = 1; d[2] = tc; break;
+        case 3: d[0] = sc; d[1] = -1; d[2] = -tc; break;
+        case 4: d[0] = sc; d[1] = -tc; d[2] = 1; break;
+        default: d[0] = -sc; d[1] = -tc; d[2] = -1; break;
+    }
+}
+
+Ptr<CubeTexture> CubeTexture::fromEquirectangular(const Image& src, int size) {
+    auto cube = std::make_shared<CubeTexture>();
+    if (src.empty() || size <= 0) return cube;
+    Image rgba = src.channels == 4 ? src : ImageUtils::toRGBA(src);
+    const float PI = 3.14159265358979f;
+    cube->images.resize(6);
+    for (int f = 0; f < 6; f++) {
+        Image& im = cube->images[f];
+        im.width = im.height = size;
+        im.channels = 4;
+        im.data.resize((size_t)size * size * 4);
+        for (int j = 0; j < size; j++)
+            for (int i = 0; i < size; i++) {
+                float d[3];
+                cubeFaceDirection(f, 2.0f * (i + 0.5f) / size - 1.0f, 2.0f * (j + 0.5f) / size - 1.0f, d);
+                // the renderer samples CubeTextures with x mirrored (three.js flipEnvMap = -1):
+                // the texel at lookup direction d shows world direction (-d.x, d.y, d.z)
+                float wx = -d[0], wy = d[1], wz = d[2];
+                float l = std::sqrt(wx * wx + wy * wy + wz * wz);
+                wx /= l; wy /= l; wz /= l;
+                // three.js equirectUv: u = atan(z, x) / 2pi + 0.5, v = asin(y) / pi + 0.5 (v up)
+                float u = std::atan2(wz, wx) / (2 * PI) + 0.5f;
+                float v = std::asin(std::fmax(-1.0f, std::fmin(1.0f, wy))) / PI + 0.5f;
+                float fx = u * rgba.width - 0.5f, fy = (1.0f - v) * rgba.height - 0.5f;
+                int x0 = (int)std::floor(fx), y0 = (int)std::floor(fy);
+                float ax = fx - x0, ay = fy - y0;
+                uint8_t* out = &im.data[((size_t)j * size + i) * 4];
+                for (int c = 0; c < 4; c++) {
+                    auto px = [&](int x, int y) {
+                        x = ((x % rgba.width) + rgba.width) % rgba.width;  // wraps around in u
+                        y = std::min(std::max(y, 0), rgba.height - 1);
+                        return (float)rgba.data[((size_t)y * rgba.width + x) * 4 + c];
+                    };
+                    float top = px(x0, y0) + (px(x0 + 1, y0) - px(x0, y0)) * ax;
+                    float bot = px(x0, y0 + 1) + (px(x0 + 1, y0 + 1) - px(x0, y0 + 1)) * ax;
+                    out[c] = (uint8_t)std::lround(top + (bot - top) * ay);
+                }
+            }
+    }
+    cube->needsUpdate = true;
+    return cube;
+}
+
+}  // namespace three

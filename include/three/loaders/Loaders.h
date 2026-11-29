@@ -45,6 +45,16 @@ public:
     Ptr<Texture> loadFromMemory(const uint8_t* data, size_t size, const std::string& nameHint = "");
 };
 
+// Six images (+x, -x, +y, -y, +z, -z: px, nx, py, ny, pz, nz) into a CubeTexture (three.js
+// CubeTextureLoader). PNG / JPEG / BMP / TGA; faces must be square and the same size.
+class CubeTextureLoader {
+public:
+    std::string path;
+    CubeTextureLoader& setPath(const std::string& p) { path = p; return *this; }
+    Ptr<CubeTexture> load(const std::vector<std::string>& urls, std::function<void(Ptr<CubeTexture>)> onLoad = nullptr,
+                          std::function<void(const std::string&)> onError = nullptr);
+};
+
 // Result of GLTFLoader (three.js `gltf` object).
 struct GLTF {
     Ptr<Scene> scene;                         // the default scene

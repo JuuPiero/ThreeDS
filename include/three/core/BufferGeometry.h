@@ -40,6 +40,7 @@ public:
     Json userData;
     uint32_t version = 0;  // bumped when attributes / index are replaced
     std::shared_ptr<void> renderData_;  // renderer-private (wireframe edges...)
+    std::shared_ptr<void> tbnData_;     // renderer-private (normal-mapping vertex buffer)
 
     // Fast access to the attributes the renderer uses (kept in sync by setAttribute).
     BufferAttribute* position = nullptr;
@@ -49,6 +50,7 @@ public:
     BufferAttribute* color = nullptr;
     BufferAttribute* skinIndex = nullptr;
     BufferAttribute* skinWeight = nullptr;
+    BufferAttribute* tangent = nullptr;     // vec4 (xyz + handedness w), see computeTangents
 
     Ptr<BufferAttribute> getIndex() const { return index; }
     BufferGeometry& setIndex(const Ptr<BufferAttribute>& idx) { index = idx; version++; return *this; }
@@ -85,6 +87,9 @@ public:
     void computeBoundingBox();
     void computeBoundingSphere();
     void computeVertexNormals();
+    // Per-vertex tangents (attribute "tangent", vec4: xyz + handedness w) from position, normal and uv
+    // (three.js BufferGeometry.computeTangents; indexed or not). Needed by normalMap / bumpMap.
+    void computeTangents();
     void normalizeNormals();
     Ptr<BufferGeometry> toNonIndexed() const;
     Ptr<BufferGeometry> clone() const;

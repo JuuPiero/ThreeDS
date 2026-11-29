@@ -1,0 +1,94 @@
+; ThreeDS lit_tbn: vertex shader of normal-mapped meshes (PICA fragment lighting with a full
+; tangent frame). The object-space tangent-frame quaternion of each vertex (built on the CPU,
+; RenderUtils::buildTbnVertices) is rotated into eye space by the modelview rotation, given as
+; the 4x4 matrix of the left quaternion product (qmv). Texture coordinates: units 1 and 2 = uv
+; through their uv transforms; unit 0 = tm0 * (uv * sel.x + eye position * sel.y + reflection *
+; sel.z) (color map / shadow map lookup / environment cube map).
+
+.fvec proj[4], mv[4], qmv[4], tm0[3], tm1[2], tm2[2]
+.fvec sel
+
+.constf myconst(0.0, 1.0, 2.0, 0.5)
+.alias  zeros myconst.xxxx
+.alias  ones  myconst.yyyy
+
+.out outpos position
+.out outclr color
+.out outtc0 texcoord0.xy
+.out outtc0w texcoord0w o2.w
+.out outtc1 texcoord1
+.out outtc2 texcoord2
+.out outview view
+.out outnq normalquat
+
+.in inpos v0
+.in inuv v1
+.in inq v2
+.in inclr v3
+
+.proc main
+	; r1 = eye position
+	dp4 r1.x, mv[0], inpos
+	dp4 r1.y, mv[1], inpos
+	dp4 r1.z, mv[2], inpos
+	dp4 r1.w, mv[3], inpos
+
+	dp4 outpos.x, proj[0], r1
+	dp4 outpos.y, proj[1], r1
+	dp4 outpos.z, proj[2], r1
+	dp4 outpos.w, proj[3], r1
+
+	; view vector towards the eye (local viewer)
+	mov outview, -r1
+
+	; eye-space tangent frame: q_eye = q_mv * q_object
+	dp4 r3.x, qmv[0], inq
+	dp4 r3.y, qmv[1], inq
+	dp4 r3.z, qmv[2], inq
+	dp4 r3.w, qmv[3], inq
+	mov outnq, r3
+
+	mov outclr, inclr
+
+	; uv (u, v, 0, 1)
+	mov r4, zeros
+	mov r4.xy, inuv.xy
+	mov r4.w, ones
+	dp4 outtc1.x, tm1[0], r4
+	dp4 outtc1.y, tm1[1], r4
+	dp4 outtc2.x, tm2[0], r4
+	dp4 outtc2.y, tm2[1], r4
+
+	; eye normal = q_eye rotating +Z: (2 (xz + wy), 2 (yz - wx), 1 - 2 (x^2 + y^2))
+	mul r8, r3.xyzz, r3.zzzz
+	mul r9, r3.wwww, r3.yxxx
+	mov r10, zeros
+	add r10.x, r8.x, r9.x
+	add r10.y, r8.y, -r9.y
+	add r10.xy, r10.xy, r10.xy
+	mul r11, r3, r3
+	add r11.x, r11.x, r11.y
+	add r11.x, r11.x, r11.x
+	add r10.z, ones, -r11.x
+
+	; reflection of the view direction: e - 2 (n . e) n, e = normalize(eye)
+	dp3 r12.x, r1, r1
+	rsq r12.x, r12.x
+	mul r12, r1.xyzz, r12.xxxx
+	dp3 r13.x, r10, r12
+	add r13.x, r13.x, r13.x
+	mul r14, r10, r13.xxxx
+	add r7, r12, -r14
+	mov r7.w, ones
+
+	; unit 0 source
+	mul r6, sel.xxxx, r4
+	mul r5, sel.yyyy, r1
+	add r6, r6, r5
+	mul r5, sel.zzzz, r7
+	add r6, r6, r5
+	dp4 outtc0.x, tm0[0], r6
+	dp4 outtc0.y, tm0[1], r6
+	dp4 outtc0.w, tm0[2], r6
+	end
+.end

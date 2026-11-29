@@ -10,10 +10,12 @@
 #include <cstring>
 #include <map>
 #include "three/core/Raycaster.h"
+#include "three/extras/RenderUtils.h"
 #include "three/lights/Light.h"
 #include "three/materials/Material.h"
 #include "three/math/MathUtils.h"
 #include "three/objects/Mesh.h"
+#include "lit_tbn_shbin.h"
 
 namespace three {
 
@@ -27,6 +29,7 @@ struct Stage {
     GLenum func, funcA;
     float color[4];
     float scale, scaleA;
+    GLuint bufRgb, bufA;      // write the result into the combiner buffer (read 2 stages later)
     void init() {
         for (int i = 0; i < 3; i++) {
             src[i] = srcA[i] = GL_PREVIOUS;
@@ -36,17 +39,26 @@ struct Stage {
         func = funcA = GL_REPLACE;
         color[0] = color[1] = color[2] = color[3] = 1;
         scale = scaleA = 1;
+        bufRgb = bufA = GL_FALSE;
     }
 };
 
 struct TevProg {
     int count = 0;
     Stage st[6];
+    bool overflow = false;   // a material wanted more than the 6 PICA stages
     Stage& add() {
+        static Stage scratch;
+        if (count >= 6) {
+            overflow = true;
+            scratch.init();
+            return scratch;
+        }
         Stage& s = st[count++];
         s.init();
         return s;
     }
+    int free() const { return 6 - count; }
 };
 
 inline float sat(float v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
@@ -533,6 +545,8 @@ struct Renderer::Impl {
             glCombinerColor3DS(i, s.color[0], s.color[1], s.color[2], s.color[3]);
             glCombinerScale3DS(i, GL_RGB, s.scale);
             glCombinerScale3DS(i, GL_ALPHA, s.scaleA);
+            glCombinerBufferWrite3DS(i, GL_RGB, (GLboolean)s.bufRgb);
+            glCombinerBufferWrite3DS(i, GL_ALPHA, (GLboolean)s.bufA);
         }
         std::memcpy(&tev, &p, sizeof(TevProg));
         tevValid = true;
@@ -713,6 +727,210 @@ struct Renderer::Impl {
         }
         glMatrixMode(GL_MODELVIEW);
         texMatrix[u] = want;
+    }
+    // explicit texture matrix of unit u (environment / shadow lookups)
+    void loadTextureMatrix(int u, const float* m) {
+        setActiveUnit(u);
+        glMatrixMode(GL_TEXTURE);
+        glLoadMatrixf(m);
+        glMatrixMode(GL_MODELVIEW);
+        texMatrix[u] = true;
+    }
+
+    // ---------------------------------------------------------------- unit 0: cube maps / texgen
+    int texGen0 = -1;      // 0 off, 1 reflection map, 2 eye linear (shadow lookups)
+    int cubeOn = -1;       // GL_TEXTURE_CUBE_MAP enabled on unit 0
+    GLuint boundCube = NONE;
+
+    void setTexGen0(int mode) {
+        if (texGen0 == mode) return;
+        texGen0 = mode;
+        setActiveUnit(0);
+        if (mode == 0) {
+            glDisable(GL_TEXTURE_GEN_S);
+            glDisable(GL_TEXTURE_GEN_T);
+            glDisable(GL_TEXTURE_GEN_R);
+            glDisable(GL_TEXTURE_GEN_Q);
+            return;
+        }
+        if (mode == 1) {
+            for (GLenum c = GL_S; c <= GL_R; c++) glTexGeni(c, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);
+            glDisable(GL_TEXTURE_GEN_Q);
+        } else {
+            // eye-linear with identity planes given under an identity modelview: (s, t, r, q) =
+            // eye coordinates; the texture matrix maps them into the shadow map
+            glMatrixMode(GL_MODELVIEW);
+            glPushMatrix();
+            glLoadIdentity();
+            static const float P[4][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
+            for (int c = 0; c < 4; c++) {
+                glTexGenfv(GL_S + c, GL_EYE_PLANE, P[c]);
+                glTexGeni(GL_S + c, GL_TEXTURE_GEN_MODE, GL_EYE_LINEAR);
+            }
+            glPopMatrix();
+            glEnable(GL_TEXTURE_GEN_Q);
+        }
+        glEnable(GL_TEXTURE_GEN_S);
+        glEnable(GL_TEXTURE_GEN_T);
+        glEnable(GL_TEXTURE_GEN_R);
+    }
+    void setCubeEnabled(bool on) {
+        if (cubeOn == (int)on) return;
+        cubeOn = on;
+        setActiveUnit(0);
+        if (on) glEnable(GL_TEXTURE_CUBE_MAP);
+        else glDisable(GL_TEXTURE_CUBE_MAP);
+    }
+    static int pow2Size(int v) {
+        int p = 8;
+        while (p < v && p < 1024) p <<= 1;
+        if (p > v && p > 8 && (p - v) > (v - p / 2)) p >>= 1;
+        return p;
+    }
+    void uploadCube(CubeTexture& c) {
+        if (c.images.size() != 6 || c.images[0].empty()) return;
+        if (!c.glTexture_) {
+            glGenTextures(1, &c.glTexture_);
+            r->info.memory.textures++;
+        }
+        setActiveUnit(0);
+        glBindTexture(GL_TEXTURE_CUBE_MAP, c.glTexture_);
+        boundCube = c.glTexture_;
+        int size = pow2Size(std::max(c.images[0].width, c.images[0].height));
+        glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, c.magFilter == NearestFilter ? GL_NEAREST : GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        for (int f = 0; f < 6; f++) {
+            const Image* img = &c.images[f];
+            Image work;
+            if (img->width != size || img->height != size) {
+                work = ImageUtils::resize(*img, size, size);
+                img = &work;
+            }
+            GLenum base = img->channels == 1 ? GL_LUMINANCE : img->channels == 2 ? GL_LUMINANCE_ALPHA : img->channels == 3 ? GL_RGB : GL_RGBA;
+            glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, (GLint)mapInternal(c.internalFormat, base), size, size, 0, base,
+                         GL_UNSIGNED_BYTE, img->data.data());
+        }
+        if (!c.keepImage) std::vector<Image>().swap(c.images);
+        c.glVersion_ = c.version();
+    }
+    bool bindCube(Texture* t) {
+        CubeTexture& c = static_cast<CubeTexture&>(*t);
+        if (c.glVersion_ != c.version() && c.images.size() == 6) uploadCube(c);
+        if (!c.glTexture_) return false;
+        if (boundCube != c.glTexture_) {
+            setActiveUnit(0);
+            glBindTexture(GL_TEXTURE_CUBE_MAP, c.glTexture_);
+            boundCube = c.glTexture_;
+        }
+        return true;
+    }
+    // Environment texture as a cube map: CubeTextures as they are, equirectangular textures
+    // converted once (cached in the texture, rebuilt when it changes).
+    // Textures derived on the CPU from a source texture, cached in its renderData_ (rebuilt when
+    // the source or the parameters change): equirect -> cube, height -> normal map, scaled normals.
+    struct DerivedTexture {
+        int kind = 0;               // 1 cube from equirect, 2 normal map from height, 3 scaled normal map
+        uint32_t version = ~0u;
+        float k1 = 0, k2 = 0;
+        Ptr<Texture> tex;
+    };
+    DerivedTexture* derived(Texture* t, int kind, float k1, float k2) {
+        auto d = std::static_pointer_cast<DerivedTexture>(t->renderData_);
+        if (!d || d->kind != kind) {
+            d = std::make_shared<DerivedTexture>();
+            d->kind = kind;
+            t->renderData_ = d;
+        }
+        if (d->version == t->version() && d->k1 == k1 && d->k2 == k2) return d.get();
+        if (t->image.empty()) return d->tex ? d.get() : nullptr;  // CPU image gone: keep the last one
+        d->version = t->version();
+        d->k1 = k1;
+        d->k2 = k2;
+        return d.get();
+    }
+    Texture* resolveEnv(Texture* t) {
+        if (!t) return nullptr;
+        if (t->isCubeTexture()) {
+            const CubeTexture& c = static_cast<const CubeTexture&>(*t);
+            return (c.glTexture_ || c.images.size() == 6) ? t : nullptr;
+        }
+        if (t->mapping != EquirectangularReflectionMapping && t->mapping != EquirectangularRefractionMapping) return nullptr;
+        bool stale = !t->renderData_ || static_cast<DerivedTexture*>(t->renderData_.get())->version != t->version();
+        DerivedTexture* d = derived(t, 1, 0, 0);
+        if (!d) return nullptr;
+        if (stale && !t->image.empty()) {
+            int size = std::min(256, std::max(32, pow2Size(t->image.height / 2)));
+            d->tex = CubeTexture::fromEquirectangular(t->image, size);
+        }
+        return d->tex.get();
+    }
+    // The normal map a lit material is drawn with: normalMap (rescaled on the CPU when normalScale
+    // != 1 and its image is still in memory) or a bumpMap converted to normals.
+    Texture* normalTexture(const MeshLitMaterial& m) {
+        auto copyParams = [](Texture& dst, const Texture& src) {
+            dst.flipY = src.flipY;
+            dst.wrapS = src.wrapS;
+            dst.wrapT = src.wrapT;
+            dst.magFilter = src.magFilter;
+            dst.minFilter = src.minFilter;
+            dst.generateMipmaps = src.generateMipmaps;
+            dst.offset = src.offset;
+            dst.repeat = src.repeat;
+            dst.center = src.center;
+            dst.rotation = src.rotation;
+        };
+        if (m.normalMap) {
+            Texture* t = m.normalMap.get();
+            float sx = m.normalScale.x, sy = m.normalScale.y;
+            if (sx == 1 && sy == 1) return t;
+            bool stale = !t->renderData_ || static_cast<DerivedTexture*>(t->renderData_.get())->kind != 3 ||
+                         static_cast<DerivedTexture*>(t->renderData_.get())->version != t->version() ||
+                         static_cast<DerivedTexture*>(t->renderData_.get())->k1 != sx ||
+                         static_cast<DerivedTexture*>(t->renderData_.get())->k2 != sy;
+            DerivedTexture* d = derived(t, 3, sx, sy);
+            if (!d) return t;  // image already released: unscaled
+            if (stale && !t->image.empty()) {
+                d->tex = Texture::create(RenderUtils::scaleNormalMap(t->image, sx, sy));
+                copyParams(*d->tex, *t);
+            }
+            return d->tex ? d->tex.get() : t;
+        }
+        if (m.bumpMap) {
+            Texture* t = m.bumpMap.get();
+            float k = m.bumpScale * 8.0f;
+            bool stale = !t->renderData_ || static_cast<DerivedTexture*>(t->renderData_.get())->kind != 2 ||
+                         static_cast<DerivedTexture*>(t->renderData_.get())->version != t->version() ||
+                         static_cast<DerivedTexture*>(t->renderData_.get())->k1 != k;
+            DerivedTexture* d = derived(t, 2, k, 0);
+            if (!d) return nullptr;
+            if (stale && !t->image.empty()) {
+                d->tex = Texture::create(RenderUtils::bumpToNormalMap(t->image, k, t->wrapS == RepeatWrapping));
+                copyParams(*d->tex, *t);
+            }
+            return d->tex.get();
+        }
+        return nullptr;
+    }
+    // Texture matrix of an environment lookup: world direction -> cube lookup, three.js style
+    // (envMapRotation with the sign flips of WebGLMaterials, x mirrored for CubeTextures).
+    // `fromEye`: the input is an eye-space vector (texgen reflection), else world.
+    void envMatrix(const Euler& rot, bool fromEye, const Camera& cam, float out[16]) {
+        Euler e1(-rot.x, rot.y, rot.z, rot.order);  // -x,-y,-z then y,z flipped back (CubeTexture)
+        Matrix4 R;
+        R.makeRotationFromEuler(e1);
+        Matrix4 flip;
+        flip.makeScale(-1, 1, 1);
+        Matrix4 M;
+        M.multiplyMatrices(R, flip);
+        if (fromEye) {
+            Matrix4 vinv;
+            vinv.extractRotation(cam.matrixWorld);
+            M.multiply(vinv);
+        }
+        std::memcpy(out, M.elements, sizeof(float) * 16);
     }
 
     void ensureRenderTarget(RenderTarget& rt) {
@@ -998,8 +1216,8 @@ struct Renderer::Impl {
     // primary color comes from a per-vertex color array; `bakedColor`: that array already
     // holds color * opacity (lines / points).
     void setMaterial(const Material& m, bool frontCWFlip, bool vertexColor, bool bakedColor, const float* instanceColor,
-                     bool forceUnlit = false) {
-        useProgram(0);
+                     bool forceUnlit = false, Texture* bumpTex = nullptr, GLuint program = 0) {
+        useProgram(program);
         setDepthTest(m.depthTest);
         setDepthMask(m.depthWrite);
         setDepthFunc(mapDepthFunc(m.depthFunc));
@@ -1017,6 +1235,10 @@ struct Renderer::Impl {
         TevProg p;
         int unit = 0;
         Texture* units[3] = {nullptr, nullptr, nullptr};
+        // environment map: cube map on unit 0 (the only unit with cube maps) + reflection texgen
+        const Euler* envRot = nullptr;
+        Texture* env = forceUnlit ? nullptr : resolveEnv(envMapOf(m, &envRot));
+        if (env) unit = 1;
         auto useUnit = [&](Texture* t) -> int {
             if (!t || unit >= 3) return -1;
             if (!t->isRenderTargetTexture() && t->image.empty() && t->nativeLevels.empty() && !t->glTexture_) return -1;
@@ -1085,6 +1307,7 @@ struct Renderer::Impl {
                     s.func = GL_ADD;
                 }
             }
+            if (env) addEnvStages(p, m);
         } else {
             // unlit: stage 0 = base color * vertex color
             Stage& s0 = p.add();
@@ -1124,7 +1347,11 @@ struct Renderer::Impl {
                     s.func = GL_MODULATE;
                 }
             }
+            if (env) addEnvStages(p, m);
         }
+        // normal map: a texture unit read by the lighting unit (no combiner stage)
+        int bumpU = (lit && bumpTex) ? useUnit(bumpTex) : -1;
+        setBumpUnit(bumpU);
         int alphaU = useUnit(m.alphaMap.get());
         if (alphaU >= 0) {
             Stage& s = p.add();
@@ -1144,10 +1371,124 @@ struct Renderer::Impl {
                 setTextureMatrix(u, units[u]);
             }
         }
+        for (int u = 0; u < 3; u++) unitTex[u] = units[u];
+        unit0Env = false;
+        if (env && bindCube(env)) {
+            setCubeEnabled(true);
+            setTexGen0(1);
+            envMatrix(*envRot, true, *camera, unit0Matrix);
+            loadTextureMatrix(0, unit0Matrix);
+            unit0Env = true;
+        } else {
+            setCubeEnabled(false);
+            setTexGen0(0);
+        }
+        if (p.overflow && !overflowWarned) {
+            overflowWarned = true;
+            std::printf("ThreeDS: material '%s' needs more than 6 combiner stages: last stages dropped\n", m.name.c_str());
+        }
         applyTev(p);
         currentUnits = unit;
     }
     int currentUnits = 0;
+    bool overflowWarned = false;
+    Texture* unitTex[3] = {nullptr, nullptr, nullptr};  // textures of the last setMaterial
+    bool unit0Env = false;                              // unit 0 = environment cube map
+    float unit0Matrix[16];                              // its texture matrix (eye -> lookup)
+    int bumpState = -2;
+    void setBumpUnit(int u) {
+        if (bumpState == u) return;
+        bumpState = u;
+        glLightingBumpMap3DS(u >= 0 ? GL_NORMAL_MAP : GL_NONE, u >= 0 ? u : 0, GL_FALSE);
+    }
+
+    // material.envMap (or scene.environment for MeshStandard / MeshPhysical); `rot` = its rotation
+    Texture* envMapOf(const Material& m, const Euler** rot) {
+        static const Euler zero;
+        *rot = &zero;
+        if (m.type == MaterialType::MeshBasic) {
+            const MeshBasicMaterial& b = static_cast<const MeshBasicMaterial&>(m);
+            *rot = &b.envMapRotation;
+            return b.envMap.get();
+        }
+        if (!m.usesLights() || m.type == MaterialType::MeshToon) return nullptr;
+        const MeshLitMaterial& l = static_cast<const MeshLitMaterial&>(m);
+        *rot = &l.envMapRotation;
+        if (l.envMap) return l.envMap.get();
+        if ((m.type == MaterialType::MeshStandard || m.type == MaterialType::MeshPhysical) && scene && scene->environment) {
+            *rot = &scene->environmentRotation;
+            return scene->environment.get();
+        }
+        return nullptr;
+    }
+
+    // Environment reflection stages (cube map on unit 0), after lighting / emission like three.js's
+    // envmap_fragment: Multiply / Mix / Add with reflectivity for Basic / Lambert / Phong, and for
+    // Standard / Physical an added specular reflection: env * F0 * (1 - roughness)^2 * intensity
+    // with F0 = mix(0.04, color, metalness) (no blur by roughness: the PICA has no PMREM).
+    void addEnvStages(TevProg& p, const Material& m) {
+        bool standard = m.type == MaterialType::MeshStandard || m.type == MaterialType::MeshPhysical;
+        if (standard) {
+            const MeshStandardMaterial& s = static_cast<const MeshStandardMaterial&>(m);
+            float metal = sat(s.metalness), rough = sat(s.roughness);
+            float k = (1 - rough) * (1 - rough) * s.envMapIntensity;
+            if (!s.envMap && scene) k *= scene->environmentIntensity;
+            Stage& st = p.add();
+            st.src[0] = GL_TEXTURE0;
+            st.src[1] = GL_CONSTANT;
+            st.src[2] = GL_PREVIOUS;
+            st.func = GL_MULTIPLY_ADD_3DS;
+            float f0[3] = {0.04f + (s.color.r - 0.04f) * metal, 0.04f + (s.color.g - 0.04f) * metal, 0.04f + (s.color.b - 0.04f) * metal};
+            for (int c = 0; c < 3; c++) st.color[c] = sat(f0[c] * k);
+            return;
+        }
+        Combine combine;
+        float k;
+        if (m.type == MaterialType::MeshBasic) {
+            combine = static_cast<const MeshBasicMaterial&>(m).combine;
+            k = static_cast<const MeshBasicMaterial&>(m).reflectivity;
+        } else {
+            combine = static_cast<const MeshLitMaterial&>(m).combine;
+            k = static_cast<const MeshLitMaterial&>(m).reflectivity;
+        }
+        k = sat(k);
+        if (combine == MixOperation) {         // mix(prev, env, k)
+            Stage& st = p.add();
+            st.src[0] = GL_TEXTURE0;
+            st.src[1] = GL_PREVIOUS;
+            st.src[2] = GL_CONSTANT;
+            st.func = GL_INTERPOLATE;
+            st.color[0] = st.color[1] = st.color[2] = k;
+        } else if (combine == AddOperation) {  // prev + env * k
+            Stage& st = p.add();
+            st.src[0] = GL_TEXTURE0;
+            st.src[1] = GL_CONSTANT;
+            st.src[2] = GL_PREVIOUS;
+            st.func = GL_MULTIPLY_ADD_3DS;
+            st.color[0] = st.color[1] = st.color[2] = k;
+        } else if (k >= 0.999f) {              // prev * env
+            Stage& st = p.add();
+            st.src[0] = GL_PREVIOUS;
+            st.src[1] = GL_TEXTURE0;
+            st.func = GL_MODULATE;
+        } else if (p.free() >= 2) {
+            // mix(prev, prev * env, k): the previous result goes through the combiner buffer
+            // (written by the last stage, readable two stages later)
+            p.st[p.count - 1].bufRgb = GL_TRUE;
+            Stage& a = p.add();
+            a.src[0] = GL_PREVIOUS;
+            a.src[1] = GL_TEXTURE0;
+            a.func = GL_MODULATE;
+            Stage& b = p.add();
+            b.src[0] = GL_PREVIOUS;
+            b.src[1] = GL_PREVIOUS_BUFFER_3DS;
+            b.src[2] = GL_CONSTANT;
+            b.func = GL_INTERPOLATE;
+            b.color[0] = b.color[1] = b.color[2] = k;
+        } else {
+            p.overflow = true;
+        }
+    }
 
     void applyLitMaterial(const MeshLitMaterial& m, bool vertexColor) {
         (void)vertexColor;
@@ -1326,7 +1667,7 @@ struct Renderer::Impl {
             glVertexPointer(pos->itemSize, t, 0, nullptr);
         }
         enableArray(GL_VERTEX_ARRAY, arrVertex, true);
-        bool lit = lighting == 1;
+        bool lit = lighting == 1 || texGen0 == 1;  // normals: lighting or reflection texgen
         if (lit && (normals || g.normal)) {
             if (normals) {
                 bindArrayBuffer(0);
@@ -1733,7 +2074,7 @@ struct Renderer::Impl {
                 glNormalPointer(GL_FLOAT, stride, (const void*)off);
                 off += 12;
             }
-            enableArray(GL_NORMAL_ARRAY, arrNormal, b->hasNormal && lighting == 1);
+            enableArray(GL_NORMAL_ARRAY, arrNormal, b->hasNormal && (lighting == 1 || texGen0 == 1));
             if (b->hasUv) {
                 for (int u = 0; u < 3; u++) {
                     if (u < currentUnits) {
@@ -1952,6 +2293,8 @@ struct Renderer::Impl {
         setFrontFaceCW(mesh.matrixWorld.determinant() < 0);
         setFog(fogActive && m.fog);
         setLighting(m.lights);
+        setCubeEnabled(false);
+        setBumpUnit(-1);
         useProgram(sp->program);
         // built-in uniforms (row-major registers: transpose = GL_TRUE semantics of picasso)
         if (sp->uProj >= 0) {
@@ -2061,6 +2404,172 @@ struct Renderer::Impl {
         countDraw((int)(e - s), 0);
     }
 
+    // ---------------------------------------------------------------- normal maps
+    struct TbnProgram {
+        bool tried = false, ok = false;
+        GLuint program = 0, vs = 0;
+        GLint uProj = -1, uMV = -1, uQmv = -1, uTm0 = -1, uTm1 = -1, uTm2 = -1, uSel = -1;
+        GLint aPos = -1, aUv = -1, aQ = -1, aColor = -1;
+    } tbn;
+    struct TbnGpu {
+        uint32_t geometry = ~0u, pos = ~0u, nrm = ~0u, uv = ~0u, tan = ~0u, col = ~0u;
+        bool color = false, ok = false;
+        GLuint vbo = 0, ibo = 0;
+        int stride = 0, indexCount = 0;
+        ~TbnGpu() {
+            if (vbo) glDeleteBuffers(1, &vbo);
+            if (ibo) glDeleteBuffers(1, &ibo);
+        }
+    };
+    bool tbnProgram() {
+        if (tbn.tried) return tbn.ok;
+        tbn.tried = true;
+        tbn.vs = glCreateShader(GL_VERTEX_SHADER);
+        glShaderBinary(1, &tbn.vs, GL_SHADER_BINARY_PICA_3DS, lit_tbn_shbin, (GLsizei)lit_tbn_shbin_size);
+        tbn.program = glCreateProgram();
+        glAttachShader(tbn.program, tbn.vs);
+        glLinkProgram(tbn.program);
+        GLint ok = 0;
+        glGetProgramiv(tbn.program, GL_LINK_STATUS, &ok);
+        if (!ok) {
+            std::printf("ThreeDS: normal-map shader failed to link\n");
+            return false;
+        }
+        GLuint p = tbn.program;
+        tbn.uProj = glGetUniformLocation(p, "proj");
+        tbn.uMV = glGetUniformLocation(p, "mv");
+        tbn.uQmv = glGetUniformLocation(p, "qmv");
+        tbn.uTm0 = glGetUniformLocation(p, "tm0");
+        tbn.uTm1 = glGetUniformLocation(p, "tm1");
+        tbn.uTm2 = glGetUniformLocation(p, "tm2");
+        tbn.uSel = glGetUniformLocation(p, "sel");
+        tbn.aPos = glGetAttribLocation(p, "inpos");
+        tbn.aUv = glGetAttribLocation(p, "inuv");
+        tbn.aQ = glGetAttribLocation(p, "inq");
+        tbn.aColor = glGetAttribLocation(p, "inclr");
+        tbn.ok = tbn.aPos >= 0 && tbn.aQ >= 0;
+        return tbn.ok;
+    }
+    bool wantsNormalMap(const Mesh& mesh, const Material& m) {
+        if (!m.usesLights() || m.type == MaterialType::MeshToon) return false;
+        const MeshLitMaterial& lm = static_cast<const MeshLitMaterial&>(m);
+        if (!lm.normalMap && !lm.bumpMap) return false;
+        if (mesh.isSkinnedMesh()) return false;  // CPU skinning does not skin tangents (yet)
+        const BufferGeometry& g = *mesh.geometry;
+        return g.normal && g.uv && g.position;
+    }
+    // Uploads rows 0..n-1 of a column-major matrix into consecutive picasso registers.
+    static void uniformRows(GLint loc, const float* m, int n) {
+        if (loc < 0) return;
+        float rows[16];
+        for (int r = 0; r < n; r++)
+            for (int c = 0; c < 4; c++) rows[r * 4 + c] = m[c * 4 + r];
+        glUniform4fv(loc, n, rows);
+    }
+    bool drawNormalMapped(Mesh& mesh, const Material& m, int start, int count, const Camera& cam) {
+        const MeshLitMaterial& lm = static_cast<const MeshLitMaterial&>(m);
+        Texture* nt = normalTexture(lm);
+        if (!nt || !tbnProgram()) return false;
+        BufferGeometry& g = *mesh.geometry;
+        if (!g.tangent) g.computeTangents();
+        if (!g.tangent) return false;
+        bool vcol = m.vertexColors && g.color;
+        auto gpu = std::static_pointer_cast<TbnGpu>(g.tbnData_);
+        if (!gpu) {
+            gpu = std::make_shared<TbnGpu>();
+            g.tbnData_ = gpu;
+        }
+        uint32_t cv = g.color ? g.color->version() : 0;
+        if (gpu->geometry != g.version || gpu->pos != g.position->version() || gpu->nrm != g.normal->version() ||
+            gpu->uv != g.uv->version() || gpu->tan != g.tangent->version() || gpu->col != cv || gpu->color != vcol) {
+            RenderUtils::TbnVertices tv;
+            gpu->ok = RenderUtils::buildTbnVertices(g, vcol, tv);
+            if (gpu->ok) {
+                if (!gpu->vbo) glGenBuffers(1, &gpu->vbo);
+                if (!gpu->ibo) glGenBuffers(1, &gpu->ibo);
+                bindArrayBuffer(gpu->vbo);
+                glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(tv.data.size() * 4), tv.data.data(), GL_STATIC_DRAW);
+                bindElementBuffer(gpu->ibo);
+                glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(tv.index.size() * 2), tv.index.data(), GL_STATIC_DRAW);
+                gpu->stride = tv.stride;
+                gpu->indexCount = (int)tv.index.size();
+            }
+            gpu->geometry = g.version;
+            gpu->pos = g.position->version();
+            gpu->nrm = g.normal->version();
+            gpu->uv = g.uv->version();
+            gpu->tan = g.tangent->version();
+            gpu->col = cv;
+            gpu->color = vcol;
+        }
+        if (!gpu->ok) return false;
+        setMaterial(m, mesh.matrixWorld.determinant() < 0, vcol, false, nullptr, false, nt, tbn.program);
+        if (perObjectLights && lighting == 1) selectLights(mesh);
+        // uniforms
+        float pm[16];
+        std::memcpy(pm, cam.projectionMatrix.elements, sizeof(pm));
+        gl3dsFixProjection(pm);
+        uniformRows(tbn.uProj, pm, 4);
+        uniformRows(tbn.uMV, mesh.modelViewMatrix.elements, 4);
+        Matrix4 rot;
+        rot.extractRotation(mesh.modelViewMatrix);
+        Quaternion a;
+        a.setFromRotationMatrix(rot);
+        float q[16] = {a.w, -a.z, a.y, a.x, a.z, a.w, -a.x, a.y, -a.y, a.x, a.w, a.z, -a.x, -a.y, -a.z, a.w};
+        if (tbn.uQmv >= 0) glUniform4fv(tbn.uQmv, 4, q);
+        float tm[3][16];
+        for (int u = 0; u < 3; u++) {
+            Matrix4 id;
+            std::memcpy(tm[u], id.elements, sizeof(float) * 16);
+            Texture* t = unitTex[u];
+            if (t && t->hasTransform()) {
+                if (t->matrixAutoUpdate) t->updateMatrix();
+                const float* e = t->matrix.elements;
+                float m4[16] = {e[0], e[1], 0, 0, e[3], e[4], 0, 0, 0, 0, 1, 0, e[6], e[7], 0, 1};
+                std::memcpy(tm[u], m4, sizeof(m4));
+            }
+        }
+        float sel[4] = {1, 0, 0, 0};
+        if (unit0Env) {
+            std::memcpy(tm[0], unit0Matrix, sizeof(float) * 16);
+            sel[0] = 0;
+            sel[2] = 1;
+        }
+        uniformRows(tbn.uTm0, tm[0], 3);
+        uniformRows(tbn.uTm1, tm[1], 2);
+        uniformRows(tbn.uTm2, tm[2], 2);
+        if (tbn.uSel >= 0) glUniform4fv(tbn.uSel, 1, sel);
+        // attributes
+        bindArrayBuffer(gpu->vbo);
+        GLsizei stride = gpu->stride * 4;
+        glVertexAttribPointer((GLuint)tbn.aPos, 3, GL_FLOAT, GL_FALSE, stride, (const void*)0);
+        glEnableVertexAttribArray((GLuint)tbn.aPos);
+        if (tbn.aUv >= 0) {
+            glVertexAttribPointer((GLuint)tbn.aUv, 2, GL_FLOAT, GL_FALSE, stride, (const void*)(3 * 4));
+            glEnableVertexAttribArray((GLuint)tbn.aUv);
+        }
+        glVertexAttribPointer((GLuint)tbn.aQ, 4, GL_FLOAT, GL_FALSE, stride, (const void*)(5 * 4));
+        glEnableVertexAttribArray((GLuint)tbn.aQ);
+        if (tbn.aColor >= 0) {
+            if (vcol) {
+                glVertexAttribPointer((GLuint)tbn.aColor, 4, GL_FLOAT, GL_FALSE, stride, (const void*)(9 * 4));
+                glEnableVertexAttribArray((GLuint)tbn.aColor);
+            } else {
+                glDisableVertexAttribArray((GLuint)tbn.aColor);
+                glVertexAttrib4f((GLuint)tbn.aColor, 1, 1, 1, 1);
+            }
+        }
+        int total = gpu->indexCount;
+        int s = std::max(start, g.drawRange.start);
+        long e = std::min<long>(total, (long)g.drawRange.start + (long)g.drawRange.count);
+        if (count >= 0) e = std::min<long>(e, (long)start + count);
+        if (e <= s) return true;
+        bindElementBuffer(gpu->ibo);
+        glDrawElements(GL_TRIANGLES, (GLsizei)(e - s), GL_UNSIGNED_SHORT, (const void*)(size_t)(s * 2));
+        countDraw((int)(e - s), 0);
+        return true;
+    }
+
     // ---------------------------------------------------------------- one render item
     void drawItem(const RenderItem& it, Scene& sc, const Camera& cam) {
         Drawable* o = it.object;
@@ -2083,6 +2592,8 @@ struct Renderer::Impl {
                 drawInstanced(static_cast<InstancedMesh&>(mesh), *m, it.start, it.count, cam);
             } else if (m->type == MaterialType::MeshNormal) {
                 drawMeshNormalColors(mesh, *m, it.start, it.count);
+            } else if (wantsNormalMap(mesh, *m) && drawNormalMapped(mesh, *m, it.start, it.count, cam)) {
+                // drawn with the tangent-frame vertex shader
             } else {
                 bool vcol = m->vertexColors && mesh.geometry->color;
                 setMaterial(*m, mesh.matrixWorld.determinant() < 0, vcol, false, nullptr);
@@ -2103,9 +2614,101 @@ struct Renderer::Impl {
         if (o->onAfterRender) o->onAfterRender(*r, sc, const_cast<Camera&>(cam), *o);
     }
 
+    // Sky box for a cube / equirectangular background: a cube around the camera (rotation only),
+    // 3D texture coordinates = its corners, depth test off. Its half size sits between the near
+    // and far planes (geometric mean), so it is never clipped.
+    GLuint skyVbo = 0;
+    void drawBackgroundCube(Scene& sc, const Camera& cam, Texture* cube) {
+        useProgram(0);
+        setDepthTest(false);
+        setDepthMask(false);
+        setColorMask(true);
+        glDisable(GL_BLEND);
+        blendKey = NoBlending;
+        setAlphaTest(0);
+        setCull(0);
+        setLighting(false);
+        setFog(false);
+        static const MeshBasicMaterial noStencil;
+        setStencil(noStencil);
+        if (!bindCube(cube)) return;
+        setCubeEnabled(true);
+        setTexGen0(0);
+        TevProg p;
+        Stage& s0 = p.add();
+        s0.src[0] = s0.srcA[0] = GL_TEXTURE0;
+        s0.src[1] = s0.srcA[1] = GL_CONSTANT;
+        s0.func = s0.funcA = GL_MODULATE;
+        float k = sat(sc.backgroundIntensity);
+        s0.color[0] = s0.color[1] = s0.color[2] = k;
+        applyTev(p);
+        float tm[16];
+        envMatrix(sc.backgroundRotation, false, cam, tm);
+        loadTextureMatrix(0, tm);
+        if (!skyVbo) {
+            // 12 triangles, positions only (also the texture coordinates)
+            static const float c[8][3] = {{-1, -1, -1}, {1, -1, -1}, {1, 1, -1}, {-1, 1, -1}, {-1, -1, 1}, {1, -1, 1}, {1, 1, 1}, {-1, 1, 1}};
+            static const int f[6][4] = {{4, 5, 6, 7}, {1, 0, 3, 2}, {5, 1, 2, 6}, {0, 4, 7, 3}, {7, 6, 2, 3}, {0, 1, 5, 4}};
+            float data[36 * 3];
+            int o = 0;
+            for (int i = 0; i < 6; i++) {
+                static const int tri[6] = {0, 1, 2, 0, 2, 3};
+                for (int k2 = 0; k2 < 6; k2++)
+                    for (int a = 0; a < 3; a++) data[o++] = c[f[i][tri[k2]]][a];
+            }
+            glGenBuffers(1, &skyVbo);
+            bindArrayBuffer(skyVbo);
+            glBufferData(GL_ARRAY_BUFFER, sizeof(data), data, GL_STATIC_DRAW);
+        }
+        // projection: the camera's when perspective, else a 60 degree one with the viewport aspect
+        const float* P = cam.projectionMatrix.elements;
+        Matrix4 proj;
+        float n = 0.1f, fa = 100.0f;
+        if (P[11] != 0) {
+            proj = cam.projectionMatrix;
+            n = P[14] / (P[10] - 1.0f);
+            fa = P[14] / (P[10] + 1.0f);
+        } else {
+            proj.makePerspective(-0.0577f * vpW / vpH, 0.0577f * vpW / vpH, 0.0577f, -0.0577f, 0.1f, 100.0f);
+        }
+        float s = std::sqrt(std::fabs(n * fa));
+        if (s < std::fabs(n) * 4) s = std::fabs(n) * 4;
+        glMatrixMode(GL_PROJECTION);
+        glPushMatrix();
+        glLoadMatrixf(proj.elements);
+        Matrix4 mv;
+        mv.extractRotation(cam.matrixWorldInverse);
+        Matrix4 sc4;
+        sc4.makeScale(s, s, s);
+        mv.multiply(sc4);
+        loadModelView(mv);
+        bindArrayBuffer(skyVbo);
+        glVertexPointer(3, GL_FLOAT, 0, nullptr);
+        enableArray(GL_VERTEX_ARRAY, arrVertex, true);
+        enableArray(GL_NORMAL_ARRAY, arrNormal, false);
+        enableArray(GL_COLOR_ARRAY, arrColor, false);
+        glClientActiveTexture(GL_TEXTURE0);
+        glTexCoordPointer(3, GL_FLOAT, 0, nullptr);
+        enableTc(0, true);
+        enableTc(1, false);
+        enableTc(2, false);
+        setColor(1, 1, 1, 1);
+        glDrawArrays(GL_TRIANGLES, 0, 36);
+        countDraw(36, 0);
+        glMatrixMode(GL_PROJECTION);
+        glPopMatrix();
+        glMatrixMode(GL_MODELVIEW);
+    }
+
     void drawBackground(Scene& sc) {
         Texture* t = sc.backgroundTexture.get();
         if (!t) return;
+        if (t->isCubeTexture() || t->mapping == EquirectangularReflectionMapping || t->mapping == EquirectangularRefractionMapping) {
+            if (Texture* cube = resolveEnv(t)) drawBackgroundCube(sc, *camera, cube);
+            return;
+        }
+        setCubeEnabled(false);
+        setTexGen0(0);
         useProgram(0);
         setDepthTest(false);
         setDepthMask(false);
@@ -2152,6 +2755,9 @@ struct Renderer::Impl {
         stencilKey = ~0u;
         lighting = fog = -1;
         for (int u = 0; u < 3; u++) boundTex[u] = NONE;
+        texGen0 = cubeOn = -1;
+        bumpState = -2;
+        boundCube = NONE;
         activeUnit = -1;
         arrayBuffer = elementBuffer = NONE;
         program = NONE;

@@ -161,6 +161,82 @@ int main(int argc, char** argv) {
         std::vector<uint8_t> px = {60, 60, 60, 140, 140, 140, 210, 210, 210, 255, 255, 255};
         writePng(dir + "/ramp.png", 4, 1, 3, px);
     }
+    // sky cube map 64x64 faces sky_px / nx / py / ny / pz / nz (three.js CubeTextureLoader order):
+    // gradient sky, ground with azimuth stripes, a yellow sun towards world +X (raised 17 degrees)
+    // and a green band towards world +Z, so orientation can be checked in screenshots. Faces are
+    // stored as three.js expects them (sampled with x mirrored): the texel at GL lookup direction
+    // L shows world direction (-L.x, L.y, L.z).
+    {
+        const char* names[6] = {"px", "nx", "py", "ny", "pz", "nz"};
+        int s = 64;
+        for (int f = 0; f < 6; f++) {
+            std::vector<uint8_t> px((size_t)s * s * 3);
+            for (int j = 0; j < s; j++)
+                for (int i = 0; i < s; i++) {
+                    float sc = 2.0f * (i + 0.5f) / s - 1, tc = 2.0f * (j + 0.5f) / s - 1, L[3];
+                    switch (f) {
+                        case 0: L[0] = 1; L[1] = -tc; L[2] = -sc; break;
+                        case 1: L[0] = -1; L[1] = -tc; L[2] = sc; break;
+                        case 2: L[0] = sc; L[1] = 1; L[2] = tc; break;
+                        case 3: L[0] = sc; L[1] = -1; L[2] = -tc; break;
+                        case 4: L[0] = sc; L[1] = -tc; L[2] = 1; break;
+                        default: L[0] = -sc; L[1] = -tc; L[2] = -1; break;
+                    }
+                    float wx = -L[0], wy = L[1], wz = L[2];
+                    float l = std::sqrt(wx * wx + wy * wy + wz * wz);
+                    wx /= l; wy /= l; wz /= l;
+                    float r, g, b;
+                    if (wy >= 0) {
+                        float k = std::sqrt(wy);
+                        r = 0.80f + (0.20f - 0.80f) * k; g = 0.86f + (0.42f - 0.86f) * k; b = 0.95f + (0.85f - 0.95f) * k;
+                    } else {
+                        float az = std::atan2(wz, wx) * 12 / 3.14159265f;  // 24 stripes around
+                        bool stripe = ((int)std::floor(az) & 1) != 0;
+                        float k = std::fmin(1.0f, -wy * 3);
+                        r = (stripe ? 0.42f : 0.34f) * (1 - 0.4f * k); g = (stripe ? 0.36f : 0.30f) * (1 - 0.4f * k); b = (stripe ? 0.26f : 0.22f) * (1 - 0.4f * k);
+                    }
+                    float sun = wx * 0.957f + wy * 0.292f;  // world +X, 17 degrees up
+                    if (sun > 0.985f) { r = 1.0f; g = 0.92f; b = 0.35f; }
+                    else if (sun > 0.94f) { float k = (sun - 0.94f) / 0.045f; r += (1 - r) * k * 0.6f; g += (0.9f - g) * k * 0.6f; b += (0.5f - b) * k * 0.4f; }
+                    if (wz > 0.96f && wy > -0.15f && wy < 0.25f) { r = 0.2f; g = 0.8f; b = 0.3f; }  // world +Z marker
+                    uint8_t* p = &px[((size_t)j * s + i) * 3];
+                    p[0] = (uint8_t)(std::fmin(r, 1.0f) * 255); p[1] = (uint8_t)(std::fmin(g, 1.0f) * 255); p[2] = (uint8_t)(std::fmin(b, 1.0f) * 255);
+                }
+            writePng(dir + "/sky_" + names[f] + ".png", s, s, 3, px);
+        }
+    }
+    // tile height map (bump map) + tangent-space normal map 128x128: raised square tiles with
+    // bevelled edges and a round stud in each (normal = from the height field, three.js / OpenGL
+    // convention: +x right, +y up = towards the top of the image)
+    {
+        int w = 128, h = 128;
+        std::vector<float> hf((size_t)w * h);
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) {
+                int tx = x % 32, ty = y % 32;
+                float e = (float)std::min(std::min(tx, 31 - tx), std::min(ty, 31 - ty));
+                float v = std::fmin(1.0f, e / 5.0f);
+                float dx = tx - 15.5f, dy = ty - 15.5f, d = std::sqrt(dx * dx + dy * dy);
+                if (d < 7) v += 0.6f * std::sqrt(1 - (d / 7) * (d / 7));
+                hf[(size_t)y * w + x] = v * 0.5f;
+            }
+        std::vector<uint8_t> hp((size_t)w * h), np((size_t)w * h * 3);
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) {
+                float v = hf[(size_t)y * w + x];
+                hp[(size_t)y * w + x] = (uint8_t)(std::fmin(1.0f, v) * 255);
+                float l = hf[(size_t)y * w + (x + w - 1) % w], r = hf[(size_t)y * w + (x + 1) % w];
+                float u = hf[(size_t)((y + h - 1) % h) * w + x], dn = hf[(size_t)((y + 1) % h) * w + x];
+                float sx = (r - l) * 4.0f, sy = (u - dn) * 4.0f;  // image rows go down: +y = up
+                float nx = -sx, ny = -sy, nz = 1, nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+                uint8_t* p = &np[((size_t)y * w + x) * 3];
+                p[0] = (uint8_t)((nx / nl * 0.5f + 0.5f) * 255);
+                p[1] = (uint8_t)((ny / nl * 0.5f + 0.5f) * 255);
+                p[2] = (uint8_t)((nz / nl * 0.5f + 0.5f) * 255);
+            }
+        writePng(dir + "/tiles_height.png", w, h, 1, hp);
+        writePng(dir + "/tiles_normal.png", w, h, 3, np);
+    }
     std::printf("assets written to %s\n", dir.c_str());
     return 0;
 }

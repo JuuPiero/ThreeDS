@@ -36,6 +36,27 @@ enum TextureFilter : uint16_t {
     LinearFilter = 1006, LinearMipmapNearestFilter = 1007, LinearMipmapLinearFilter = 1008
 };
 
+// Texture mappings (how environment maps are sampled)
+enum Mapping : uint16_t {
+    UVMapping = 300, CubeReflectionMapping = 301, CubeRefractionMapping = 302,
+    EquirectangularReflectionMapping = 303, EquirectangularRefractionMapping = 304
+};
+
+// Environment map combine operations (MeshBasic / Lambert / Phong .combine)
+enum Combine : uint8_t { MultiplyOperation = 0, MixOperation = 1, AddOperation = 2 };
+
+// Shadow map types (renderer.shadowMap.type). PlanarShadowMap is ThreeDS-only: casters are
+// flattened onto renderer.shadowMap.plane (no depth texture; see README).
+enum ShadowMapType : uint8_t { BasicShadowMap = 0, PCFShadowMap = 1, PCFSoftShadowMap = 2, VSMShadowMap = 3, PlanarShadowMap = 100 };
+
+// Tone mapping (renderer.toneMapping) and color spaces (renderer.outputColorSpace)
+enum ToneMapping : uint8_t { NoToneMapping = 0, LinearToneMapping = 1, ReinhardToneMapping = 2, CineonToneMapping = 3,
+                             ACESFilmicToneMapping = 4, CustomToneMapping = 5, AgXToneMapping = 6, NeutralToneMapping = 7 };
+enum class ColorSpace : uint8_t { NoColorSpace, SRGB, LinearSRGB };
+constexpr ColorSpace SRGBColorSpace = ColorSpace::SRGB;
+constexpr ColorSpace LinearSRGBColorSpace = ColorSpace::LinearSRGB;
+constexpr ColorSpace NoColorSpace = ColorSpace::NoColorSpace;
+
 // Texture pixel formats (CPU image formats; the GPU format is chosen from `internalFormat`)
 enum PixelFormat : uint16_t { AlphaFormat = 1021, RGBFormat = 1022, RGBAFormat = 1023, LuminanceFormat = 1024, LuminanceAlphaFormat = 1025, RedFormat = 1028 };
 

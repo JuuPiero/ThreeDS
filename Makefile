@@ -21,7 +21,7 @@ OPENGL3DS ?= $(abspath $(CURDIR)/../Opengl3DS)
 TARGET   := threeds
 BUILD    := build
 SOURCES  := src/math src/core src/objects src/cameras src/lights src/materials src/geometries src/textures \
-            src/loaders src/animation src/renderers src/scenes src/extras
+            src/loaders src/animation src/renderers src/scenes src/extras src/renderers/shaders
 INCLUDES := include
 
 ARCH     := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
@@ -41,7 +41,10 @@ export VPATH   := $(foreach dir,$(SOURCES),$(CURDIR)/$(dir))
 export DEPSDIR := $(CURDIR)/$(BUILD)
 
 CPPFILES     := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
-export OFILES := $(CPPFILES:.cpp=.o)
+PICAFILES    := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.v.pica)))
+export OFILES_BIN := $(PICAFILES:.v.pica=.shbin.o)
+export HFILES := $(PICAFILES:.v.pica=_shbin.h)
+export OFILES := $(OFILES_BIN) $(CPPFILES:.cpp=.o)
 
 export INCLUDE := $(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
                   -I$(OPENGL3DS)/include \
@@ -76,6 +79,13 @@ else
 DEPENDS := $(OFILES:.o=.d)
 
 $(OUTPUT) : $(OFILES)
+
+$(filter-out $(OFILES_BIN),$(OFILES)) : $(HFILES)
+
+.PRECIOUS : %.shbin
+%.shbin.o %_shbin.h : %.shbin
+	@echo $(notdir $<)
+	@$(bin2o)
 
 -include $(DEPENDS)
 

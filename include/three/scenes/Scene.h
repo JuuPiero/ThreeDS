@@ -3,6 +3,7 @@
 #pragma once
 #include "../core/Object3D.h"
 #include "../math/Color.h"
+#include "../math/Euler.h"
 #include "../textures/Texture.h"
 
 namespace three {
@@ -38,11 +39,19 @@ public:
     Scene() { type = ObjectType::Scene; }
     static Ptr<Scene> create() { return std::make_shared<Scene>(); }
 
-    // Background: a color (cleared) and/or a texture drawn over the whole viewport.
+    // Background: a color (cleared) and/or a texture drawn over the whole viewport. A CubeTexture (or
+    // a texture with an equirectangular mapping, converted to a cube once) is drawn as a sky box
+    // around the camera, rotated by backgroundRotation.
     bool hasBackground = false;
     Color background{0, 0, 0};
     Ptr<Texture> backgroundTexture;
     float backgroundIntensity = 1;
+    Euler backgroundRotation;
+    float backgroundBlurriness = 0;   // ignored
+    // Default envMap of MeshStandardMaterial / MeshPhysicalMaterial without their own.
+    Ptr<Texture> environment;
+    float environmentIntensity = 1;
+    Euler environmentRotation;
     void setBackground(const Color& c) { background = c; hasBackground = true; }
     void setBackground(const Ptr<Texture>& t) { backgroundTexture = t; }
     void clearBackground() { hasBackground = false; backgroundTexture = nullptr; }

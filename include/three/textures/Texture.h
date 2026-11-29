@@ -48,6 +48,10 @@ public:
     int nativeWidth = 0, nativeHeight = 0;
     bool nativeIsStandardETC1 = false;  // .pkm data (standard ETC1 block order)
 
+    // UVMapping for ordinary textures; CubeReflectionMapping (CubeTexture default) / Equirectangular*:
+    // environment maps (material.envMap, scene.background). Refraction mappings are drawn as
+    // reflections (the PICA texgen has no refraction).
+    Mapping mapping = UVMapping;
     PixelFormat format = RGBAFormat;
     // PICA storage format; Auto = RGBA8 / RGB8 / LA8 / L8 / A8 from the image channels. RGBA4,
     // RGB565, RGBA5551 halve the memory and bandwidth.
@@ -86,7 +90,26 @@ public:
     mutable uint32_t glParamsKey_ = 0;
     mutable bool glMips_ = false;
     RenderTarget* renderTarget_ = nullptr;  // set for RenderTarget::texture (GPU-only texture)
+    std::shared_ptr<void> renderData_;      // renderer-private (converted cube of an equirect map...)
     bool isRenderTargetTexture() const { return renderTarget_ != nullptr; }
+    bool isCubeTexture() const { return isCube_; }
+
+protected:
+    bool isCube_ = false;
+};
+
+// Six square images: +x, -x, +y, -y, +z, -z (three.js CubeTexture / CubeTextureLoader order), rows top
+// to bottom as decoded. Sampled like three.js (x mirrored: flipEnvMap = -1) on PICA texture unit 0
+// (cube maps exist only there). Sizes: power of two 8..1024 (resized otherwise), all faces equal.
+class CubeTexture : public Texture {
+public:
+    CubeTexture();
+    explicit CubeTexture(std::vector<Image> faces);
+    static Ptr<CubeTexture> create(std::vector<Image> faces = {}) { return std::make_shared<CubeTexture>(std::move(faces)); }
+    std::vector<Image> images;
+    // Cube faces (size x size) from an equirectangular panorama (three.js
+    // WebGLCubeRenderTarget.fromEquirectangularTexture, done on the CPU).
+    static Ptr<CubeTexture> fromEquirectangular(const Image& equirect, int size);
 };
 
 // A texture from raw pixels (three.js DataTexture). Nearest filtering and no mipmaps by default.
