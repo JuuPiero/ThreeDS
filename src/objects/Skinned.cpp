@@ -267,6 +267,9 @@ void SkinnedMesh::updateSkinning() {
         pp = packedPos.data();
     }
     const float* np = (nrm && nrm->itemSize == 3) ? nrm->floats() : nullptr;
+    // morph targets first, then skinning (three.js order)
+    if (!morphedPositions.empty() && morphedPositions.size() >= (size_t)n * 3) pp = morphedPositions.data();
+    if (np && !morphedNormals.empty() && morphedNormals.size() >= (size_t)n * 3) np = morphedNormals.data();
     float* onrm = np ? skinnedNormals.data() : nullptr;
     switch (si->type) {
         case AttributeType::Uint8:
@@ -302,6 +305,20 @@ void SkinnedMesh::raycast(const Raycaster& rc, std::vector<Intersection>& inters
     Ray local = rc.ray;
     local.applyMatrix4(inv);
     computeIntersections(rc, intersects, local, -1);
+}
+
+Ptr<Object3D> SkinnedMesh::clone(bool recursive) const {
+    auto m = std::make_shared<SkinnedMesh>(geometry, material);
+    m->copyDrawable(*this, recursive);
+    m->morphTargetInfluences = morphTargetInfluences;
+    m->morphTargetDictionary = morphTargetDictionary;
+    m->bindMode = bindMode;
+    m->bindMatrix = bindMatrix;
+    m->bindMatrixInverse = bindMatrixInverse;
+    m->skeleton = skeleton;
+    m->boundingBox = boundingBox;
+    m->boundingSphere = boundingSphere;
+    return m;
 }
 
 }  // namespace three

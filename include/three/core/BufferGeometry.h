@@ -2,6 +2,7 @@
 // 2010-2026 three.js authors, MIT License.
 #pragma once
 #include <climits>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -51,6 +52,12 @@ public:
     BufferAttribute* skinIndex = nullptr;
     BufferAttribute* skinWeight = nullptr;
     BufferAttribute* tangent = nullptr;     // vec4 (xyz + handedness w), see computeTangents
+
+    // Morph targets (three.js): per attribute name ("position", "normal") one attribute per target;
+    // morphTargetsRelative = the targets hold offsets (glTF) instead of absolute values. Blended on
+    // the CPU by Mesh::applyMorphTargets (weights = mesh.morphTargetInfluences).
+    std::map<std::string, std::vector<Ptr<BufferAttribute>>> morphAttributes;
+    bool morphTargetsRelative = false;
 
     Ptr<BufferAttribute> getIndex() const { return index; }
     BufferGeometry& setIndex(const Ptr<BufferAttribute>& idx) { index = idx; version++; return *this; }

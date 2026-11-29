@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include "three/core/Object3D.h"
 #include "three/math/Quaternion.h"
 
@@ -122,15 +123,27 @@ BufferGeometry& BufferGeometry::setFromPoints(const std::vector<Vector3>& points
     return *this;
 }
 
-void BufferGeometry::computeBoundingBox() {
-    Box3 b;
-    if (position) {
-        if (position->type == AttributeType::Float32 && position->itemSize == 3) {
-            b.setFromArray(position->floats(), position->count);
-        } else {
-            for (int i = 0; i < position->count; i++) b.expandByPoint(Vector3(position->getX(i), position->getY(i), position->getZ(i)));
+// Bounds of the base positions grown by every position morph target (three.js expands the box /
+// sphere with the morphed positions the same way).
+static void morphPoints(const BufferGeometry& g, const std::function<void(const Vector3&)>& fn) {
+    const BufferAttribute* p = g.position;
+    for (int i = 0; i < p->count; i++) fn(Vector3(p->getX(i), p->getY(i), p->getZ(i)));
+    auto it = g.morphAttributes.find("position");
+    if (it == g.morphAttributes.end()) return;
+    for (const auto& t : it->second) {
+        if (!t) continue;
+        int n = std::min(t->count, p->count);
+        for (int i = 0; i < n; i++) {
+            Vector3 v(t->getX(i), t->getY(i), t->getZ(i));
+            if (g.morphTargetsRelative) v.add(Vector3(p->getX(i), p->getY(i), p->getZ(i)));
+            fn(v);
         }
     }
+}
+
+void BufferGeometry::computeBoundingBox() {
+    Box3 b;
+    if (position) morphPoints(*this, [&](const Vector3& v) { b.expandByPoint(v); });
     boundingBox = b;
 }
 
@@ -138,16 +151,13 @@ void BufferGeometry::computeBoundingSphere() {
     Sphere s;
     if (position && position->count > 0) {
         Box3 b;
-        if (position->type == AttributeType::Float32 && position->itemSize == 3) b.setFromArray(position->floats(), position->count);
-        else
-            for (int i = 0; i < position->count; i++) b.expandByPoint(Vector3(position->getX(i), position->getY(i), position->getZ(i)));
+        morphPoints(*this, [&](const Vector3& v) { b.expandByPoint(v); });
         b.getCenter(s.center);
         float maxR2 = 0;
-        for (int i = 0; i < position->count; i++) {
-            Vector3 p(position->getX(i), position->getY(i), position->getZ(i));
-            float d = s.center.distanceToSquared(p);
+        morphPoints(*this, [&](const Vector3& v) {
+            float d = s.center.distanceToSquared(v);
             if (d > maxR2) maxR2 = d;
-        }
+        });
         s.radius = std::sqrt(maxR2);
     }
     boundingSphere = s;
@@ -229,6 +239,10 @@ BufferGeometry& BufferGeometry::copy(const BufferGeometry& s) {
     attributes_.clear();
     for (const auto& a : s.attributes_) attributes_.emplace_back(a.first, a.second->clone());
     refreshSlots();
+    morphAttributes.clear();
+    for (const auto& m : s.morphAttributes)
+        for (const auto& a : m.second) morphAttributes[m.first].push_back(a ? a->clone() : nullptr);
+    morphTargetsRelative = s.morphTargetsRelative;
     groups = s.groups;
     boundingBox = s.boundingBox;
     boundingSphere = s.boundingSphere;

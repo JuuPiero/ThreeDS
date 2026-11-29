@@ -2,6 +2,8 @@
 // LineSegments, LineLoop, Sprite. API ported from three.js (src/objects/*.js), Copyright
 // 2010-2026 three.js authors, MIT License.
 #pragma once
+#include <map>
+#include <string>
 #include <vector>
 #include "../core/BufferGeometry.h"
 #include "../core/Object3D.h"
@@ -38,6 +40,8 @@ protected:
 };
 
 class Mesh : public Drawable {
+    std::vector<float> morphKey_;  // weights + versions of the last morph (renderer cache)
+
 public:
     Mesh() : Mesh(std::make_shared<BufferGeometry>(), std::make_shared<MeshBasicMaterial>()) {}
     Mesh(const Ptr<BufferGeometry>& g, const Ptr<Material>& m) {
@@ -52,6 +56,18 @@ public:
         if (!ms.empty()) material = ms[0];
     }
     static Ptr<Mesh> create(const Ptr<BufferGeometry>& g, const Ptr<Material>& m) { return std::make_shared<Mesh>(g, m); }
+
+    // Morph targets (three.js): one weight per target of geometry->morphAttributes, by index or
+    // through morphTargetDictionary (names). Blended on the CPU each frame the weights change.
+    std::vector<float> morphTargetInfluences;
+    std::map<std::string, int> morphTargetDictionary;
+    // Sizes morphTargetInfluences (zeros) from the geometry's targets; names from
+    // geometry.userData["targetNames"] when present.
+    void updateMorphTargets();
+    // Recomputes morphedPositions / morphedNormals when the weights or the attributes changed
+    // (returns true then); both are empty while every weight is 0. Called by the renderer.
+    bool applyMorphTargets();
+    std::vector<float> morphedPositions, morphedNormals;
 
     // Object-space position of a vertex (skinned meshes apply the bone transforms).
     virtual Vector3& getVertexPosition(int index, Vector3& target) const;
@@ -151,6 +167,9 @@ public:
     // Skins every vertex from skeleton->boneMatrices (call skeleton->update() first).
     void updateSkinning();
     void raycast(const Raycaster& raycaster, std::vector<Intersection>& intersects) override;
+    // Copy sharing the skeleton (three.js SkinnedMesh.clone); SkeletonUtils::clone rebinds a
+    // cloned hierarchy to its own bones.
+    Ptr<Object3D> clone(bool recursive = true) const override;
 
 private:
     std::vector<float> boneScratch_;     // 12 floats per bone (3x4 matrices)

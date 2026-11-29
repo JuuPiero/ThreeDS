@@ -52,6 +52,7 @@ std::vector<Intersection>& Raycaster::intersectObjects(const std::vector<Ptr<Obj
 // --------------------------------------------------------------------------------------- Mesh
 
 Vector3& Mesh::getVertexPosition(int index, Vector3& target) const {
+    if (!morphedPositions.empty() && (size_t)index * 3 + 2 < morphedPositions.size()) return target.fromArray(morphedPositions.data(), index * 3);
     const BufferAttribute* p = geometry->position;
     if (p->type == AttributeType::Float32 && p->itemSize >= 3) return target.fromArray(p->floats(), index * p->itemSize);
     return target.set(p->getX(index), p->getY(index), p->getZ(index));
@@ -164,6 +165,8 @@ void Mesh::raycast(const Raycaster& rc, std::vector<Intersection>& intersects) {
 Ptr<Object3D> Mesh::clone(bool recursive) const {
     auto m = std::make_shared<Mesh>(geometry, material);
     m->copyDrawable(*this, recursive);
+    m->morphTargetInfluences = morphTargetInfluences;
+    m->morphTargetDictionary = morphTargetDictionary;
     return m;
 }
 
@@ -234,6 +237,8 @@ void InstancedMesh::raycast(const Raycaster& rc, std::vector<Intersection>& inte
 Ptr<Object3D> InstancedMesh::clone(bool recursive) const {
     auto m = std::make_shared<InstancedMesh>(geometry, material, count);
     m->copyDrawable(*this, recursive);
+    m->morphTargetInfluences = morphTargetInfluences;
+    m->morphTargetDictionary = morphTargetDictionary;
     m->instanceMatrix = instanceMatrix->clone();
     if (instanceColor) m->instanceColor = instanceColor->clone();
     return m;
@@ -564,6 +569,93 @@ Line& Line::computeLineDistances() {
 Line& LineSegments::computeLineDistances() {
     if (geometry) writeLineDistances(*geometry, true);
     return *this;
+}
+
+// ------------------------------------------------------------------------------ morph targets
+
+void Mesh::updateMorphTargets() {
+    morphTargetInfluences.clear();
+    morphTargetDictionary.clear();
+    if (!geometry || geometry->morphAttributes.empty()) return;
+    size_t n = 0;
+    for (const auto& m : geometry->morphAttributes) n = std::max(n, m.second.size());
+    morphTargetInfluences.assign(n, 0.0f);
+    const Json& names = geometry->userData["targetNames"];
+    for (size_t i = 0; i < n; i++) {
+        std::string name = names.isArray() && i < names.size() && names[i].isString() ? names[i].string() : std::to_string(i);
+        morphTargetDictionary[name] = (int)i;
+    }
+}
+
+bool Mesh::applyMorphTargets() {
+    if (!geometry || !geometry->position) return false;
+    auto pit = geometry->morphAttributes.find("position");
+    if (pit == geometry->morphAttributes.end() || pit->second.empty()) {
+        if (morphedPositions.empty() && morphedNormals.empty()) return false;
+        morphedPositions.clear();
+        morphedNormals.clear();
+        morphKey_.clear();
+        return true;
+    }
+    const auto& targets = pit->second;
+    const BufferAttribute* base = geometry->position;
+    const BufferAttribute* nbase = geometry->normal;
+    auto nit = geometry->morphAttributes.find("normal");
+    const std::vector<Ptr<BufferAttribute>>* ntargets = nit != geometry->morphAttributes.end() && nbase ? &nit->second : nullptr;
+    size_t nt = std::min(targets.size(), morphTargetInfluences.size());
+    // cache key: weights + attribute versions
+    std::vector<float> key;
+    key.reserve(nt + 4);
+    for (size_t t = 0; t < nt; t++) key.push_back(morphTargetInfluences[t]);
+    key.push_back((float)geometry->version);
+    key.push_back((float)base->version());
+    key.push_back(nbase ? (float)nbase->version() : -1.0f);
+    float tv = 0;
+    for (const auto& a : targets) tv += a ? (float)a->version() : 0;
+    key.push_back(tv);
+    if (key == morphKey_) return false;
+    morphKey_ = key;
+    bool any = false;
+    for (size_t t = 0; t < nt; t++) any |= morphTargetInfluences[t] != 0;
+    if (!any) {
+        bool had = !morphedPositions.empty();
+        morphedPositions.clear();
+        morphedNormals.clear();
+        return had;
+    }
+    int n = base->count;
+    bool rel = geometry->morphTargetsRelative;
+    auto blend = [&](const BufferAttribute* b, const std::vector<Ptr<BufferAttribute>>& tg, std::vector<float>& out) {
+        out.resize((size_t)n * 3);
+        for (int i = 0; i < n; i++) {
+            out[(size_t)i * 3] = b->getX(i);
+            out[(size_t)i * 3 + 1] = b->getY(i);
+            out[(size_t)i * 3 + 2] = b->getZ(i);
+        }
+        for (size_t t = 0; t < nt && t < tg.size(); t++) {
+            float w = morphTargetInfluences[t];
+            const BufferAttribute* a = tg[t].get();
+            if (w == 0 || !a) continue;
+            int m = std::min(a->count, n);
+            for (int i = 0; i < m; i++) {
+                float* o = &out[(size_t)i * 3];
+                float x = a->getX(i), y = a->getY(i), z = a->getZ(i);
+                if (rel) {
+                    o[0] += w * x;
+                    o[1] += w * y;
+                    o[2] += w * z;
+                } else {
+                    o[0] += w * (x - b->getX(i));
+                    o[1] += w * (y - b->getY(i));
+                    o[2] += w * (z - b->getZ(i));
+                }
+            }
+        }
+    };
+    blend(base, targets, morphedPositions);
+    if (ntargets) blend(nbase, *ntargets, morphedNormals);
+    else morphedNormals.clear();
+    return true;
 }
 
 }  // namespace three

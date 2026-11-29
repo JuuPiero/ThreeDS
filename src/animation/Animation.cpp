@@ -4,6 +4,7 @@
 #include "three/animation/Animation.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include "three/core/Object3D.h"
 #include "three/math/Quaternion.h"
@@ -223,6 +224,27 @@ bool PropertyBinding::bind(Object3D& root, const std::string& trackName) {
     }
     if (!p.objectName.empty()) return false;
     const std::string& prop = p.propertyName;
+    if (prop == "morphTargetInfluences") {
+        // whole array (glTF "weights" tracks: one value per target) or one target by index / name
+        if (!node->isMesh()) return false;
+        Mesh& mesh = static_cast<Mesh&>(*node);
+        if (mesh.morphTargetInfluences.empty()) mesh.updateMorphTargets();
+        if (mesh.morphTargetInfluences.empty()) return false;
+        if (p.propertyIndex.empty()) {
+            target = mesh.morphTargetInfluences.data();
+            size = (int)mesh.morphTargetInfluences.size();
+        } else {
+            int idx = -1;
+            auto it = mesh.morphTargetDictionary.find(p.propertyIndex);
+            if (it != mesh.morphTargetDictionary.end()) idx = it->second;
+            else if (p.propertyIndex.find_first_not_of("0123456789") == std::string::npos) idx = std::atoi(p.propertyIndex.c_str());
+            if (idx < 0 || idx >= (int)mesh.morphTargetInfluences.size()) return false;
+            target = &mesh.morphTargetInfluences[(size_t)idx];
+            size = 1;
+        }
+        kind = Kind::Floats;
+        return true;
+    }
     if (prop == "position") { target = &node->position.x; size = 3; }
     else if (prop == "quaternion") { target = &node->quaternion.x; size = 4; }
     else if (prop == "scale") { target = &node->scale.x; size = 3; }

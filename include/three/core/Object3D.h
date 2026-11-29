@@ -51,6 +51,7 @@ enum class ObjectType : uint8_t {
     Line, LineSegments, LineLoop, Points, Sprite,
     Camera, PerspectiveCamera, OrthographicCamera, ArrayCamera,
     AmbientLight, HemisphereLight, DirectionalLight, PointLight, SpotLight,
+    LOD,
 };
 
 class Object3D {
@@ -111,6 +112,7 @@ public:
     bool isLineSegments() const { return type == ObjectType::LineSegments; }
     bool isPoints() const { return type == ObjectType::Points; }
     bool isSprite() const { return type == ObjectType::Sprite; }
+    bool isLOD() const { return type == ObjectType::LOD; }
     bool isBone() const { return type == ObjectType::Bone; }
     bool isScene() const { return type == ObjectType::Scene; }
     bool isGroup() const { return type == ObjectType::Group; }

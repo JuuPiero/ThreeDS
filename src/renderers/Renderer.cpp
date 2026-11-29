@@ -15,6 +15,7 @@
 #include "three/lights/Light.h"
 #include "three/materials/Material.h"
 #include "three/math/MathUtils.h"
+#include "three/objects/LOD.h"
 #include "three/objects/Mesh.h"
 #include "lit_tbn_shbin.h"
 
@@ -1612,6 +1613,7 @@ struct Renderer::Impl {
 
     void projectObject(Object3D& o, const Camera& cam) {
         if (!o.visible) return;
+        if (o.isLOD() && static_cast<LOD&>(o).autoUpdate) static_cast<LOD&>(o).update(cam);
         if (o.layers.test(cam.layers)) {
             if (o.isLight()) {
                 lights.push_back(static_cast<Light*>(&o));
@@ -1641,6 +1643,7 @@ struct Renderer::Impl {
                 }
                 if (visible && d.geometry && d.geometry->position) {
                     if (o.isSkinnedMesh()) prepareSkinning(static_cast<SkinnedMesh&>(o));
+                    else if (o.isMesh() && !o.isInstancedMesh()) static_cast<Mesh&>(o).applyMorphTargets();
                     float z = sortZ ? viewZ(&d) : 0;
                     if (!d.materials.empty() && !d.geometry->groups.empty()) {
                         for (const auto& g : d.geometry->groups) {
@@ -1664,7 +1667,8 @@ struct Renderer::Impl {
             sk.update();
             sk.renderFrame_ = frameId;
         }
-        if (sm.skinnedFrame != sk.frame) sm.updateSkinning();
+        bool morphed = sm.applyMorphTargets();  // morph first, then skin
+        if (sm.skinnedFrame != sk.frame || morphed) sm.updateSkinning();
     }
 
     // ---------------------------------------------------------------- drawing
@@ -2654,6 +2658,9 @@ struct Renderer::Impl {
             SkinnedMesh& sm = static_cast<SkinnedMesh&>(mesh);
             prepareSkinning(sm);
             if (!sm.skinnedPositions.empty()) sp = sm.skinnedPositions.data();
+        } else if (!mesh.isInstancedMesh()) {
+            mesh.applyMorphTargets();
+            if (!mesh.morphedPositions.empty()) sp = mesh.morphedPositions.data();
         }
         Matrix4 mv;
         if (mesh.isInstancedMesh()) {
@@ -2745,6 +2752,9 @@ struct Renderer::Impl {
                     SkinnedMesh& skm = static_cast<SkinnedMesh&>(mesh);
                     prepareSkinning(skm);
                     if (!skm.skinnedPositions.empty()) sp = skm.skinnedPositions.data();
+                } else if (!mesh.isInstancedMesh()) {
+                    mesh.applyMorphTargets();
+                    if (!mesh.morphedPositions.empty()) sp = mesh.morphedPositions.data();
                 }
                 int n = pos->count;
                 if ((int)planarPos.size() < n * 3) planarPos.resize((size_t)n * 3);
@@ -2840,6 +2850,7 @@ struct Renderer::Impl {
         const MeshLitMaterial& lm = static_cast<const MeshLitMaterial&>(m);
         if (!lm.normalMap && !lm.bumpMap) return false;
         if (mesh.isSkinnedMesh()) return false;  // CPU skinning does not skin tangents (yet)
+        if (!mesh.morphedPositions.empty()) return false;  // nor are morphed tangents computed
         const BufferGeometry& g = *mesh.geometry;
         return g.normal && g.uv && g.position;
     }
@@ -2997,6 +3008,9 @@ struct Renderer::Impl {
                         sp = sm.skinnedPositions.data();
                         if (!sm.skinnedNormals.empty()) sn = sm.skinnedNormals.data();
                     }
+                } else if (!mesh.morphedPositions.empty()) {
+                    sp = mesh.morphedPositions.data();
+                    if (!mesh.morphedNormals.empty()) sn = mesh.morphedNormals.data();
                 }
                 drawGeometry(*mesh.geometry, it.start, it.count, sp, sn, vcol, currentUnits);
             }

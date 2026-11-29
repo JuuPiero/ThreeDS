@@ -33,4 +33,6 @@
 #include "three/renderers/RenderTarget.h"
 #include "three/renderers/Renderer.h"
 #include "three/materials/ShaderLib.h"
+#include "three/objects/LOD.h"
+#include "three/extras/SkeletonUtils.h"
 #include "three/extras/RenderUtils.h"

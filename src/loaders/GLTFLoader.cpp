@@ -358,6 +358,29 @@ struct Parser {
             }
             g->setAttribute(m.three, a);
         }
+        // morph targets: POSITION / NORMAL offsets (morphTargetsRelative, like three.js)
+        const Json& targets = prim["targets"];
+        if (targets.isArray() && targets.size() > 0) {
+            bool anyNormal = false;
+            for (size_t t = 0; t < targets.size(); t++) anyNormal |= targets[t].has("NORMAL");
+            for (size_t t = 0; t < targets.size(); t++) {
+                const Json& tg = targets[t];
+                for (const char* key : {"POSITION", "NORMAL"}) {
+                    if (!anyNormal && key[0] == 'N') continue;
+                    Ptr<BufferAttribute> a;
+                    if (tg.has(key)) {
+                        a = accessor(tg[key].integer());
+                        if (a && a->type != AttributeType::Float32) {
+                            a = a->clone();
+                            a->convertToFloat32();
+                        }
+                    }
+                    if (!a && g->position) a = std::make_shared<Float32BufferAttribute>(g->position->count, 3);  // zero offsets
+                    g->morphAttributes[std::strcmp(key, "POSITION") == 0 ? "position" : "normal"].push_back(a);
+                }
+            }
+            g->morphTargetsRelative = true;
+        }
         if (prim.has("indices")) {
             Ptr<BufferAttribute> idx = accessor(prim["indices"].integer());
             if (!idx) return nullptr;
@@ -390,6 +413,10 @@ struct Parser {
                 b.getBoundingSphere(s);
                 g->boundingSphere = s;
             }
+        }
+        if (!g->morphAttributes.empty() && g->position) {
+            g->computeBoundingBox();  // grown by the morph targets
+            g->computeBoundingSphere();
         }
         return g;
     }
@@ -427,6 +454,14 @@ struct Parser {
             }
             o->name = uniqueName(md["name"].string());
             o->userData = md["extras"];
+            if (o->isMesh() && !g->morphAttributes.empty()) {
+                // morph weights (mesh.weights) and names (extras.targetNames, three.js convention)
+                if (md["extras"]["targetNames"].isArray()) g->userData["targetNames"] = md["extras"]["targetNames"];
+                Mesh& mm = static_cast<Mesh&>(*o);
+                mm.updateMorphTargets();
+                const Json& w = md["weights"];
+                for (size_t k = 0; w.isArray() && k < w.size() && k < mm.morphTargetInfluences.size(); k++) mm.morphTargetInfluences[k] = w[k].toFloat(0);
+            }
             objs.push_back(o);
         }
         if (objs.size() == 1) return objs[0];
@@ -512,6 +547,15 @@ struct Parser {
                     meshObj = meshTemplates[mi];
                 }
                 meshUses[mi]++;
+                if (meshObj && d["weights"].isArray()) {
+                    // node weights override the mesh's
+                    const Json& w = d["weights"];
+                    meshObj->traverse([&](Object3D& o) {
+                        if (!o.isMesh()) return;
+                        Mesh& mm = static_cast<Mesh&>(o);
+                        for (size_t k = 0; k < w.size() && k < mm.morphTargetInfluences.size(); k++) mm.morphTargetInfluences[k] = w[k].toFloat(0);
+                    });
+                }
             }
         }
         if (d.has("camera")) extras.push_back(camera(d["camera"].integer()));
@@ -598,7 +642,14 @@ struct Parser {
             if (path == "translation") tracks.push_back(VectorKeyframeTrack(nodeName + ".position", times, values, mode));
             else if (path == "rotation") tracks.push_back(QuaternionKeyframeTrack(nodeName + ".quaternion", times, values, mode));
             else if (path == "scale") tracks.push_back(VectorKeyframeTrack(nodeName + ".scale", times, values, mode));
-            // "weights" (morph targets): not supported
+            else if (path == "weights") {
+                // one track per morphed mesh under the node, all its weights per key (three.js)
+                n.traverse([&](Object3D& o) {
+                    if (!o.isMesh() || static_cast<Mesh&>(o).morphTargetInfluences.empty()) return;
+                    std::string mn = !o.name.empty() ? o.name : o.getUUID();
+                    tracks.push_back(NumberKeyframeTrack(mn + ".morphTargetInfluences", times, values, mode));
+                });
+            }
         }
         std::string name = d["name"].isString() ? d["name"].string() : "animation_" + std::to_string(index);
         return std::make_shared<AnimationClip>(name, -1, std::move(tracks));
