@@ -526,4 +526,44 @@ Box3& Box3::setFromBufferAttribute(const BufferAttribute& a) {
     return *this;
 }
 
+// three.js Line.computeLineDistances / LineSegments.computeLineDistances. Indexed geometries are
+// handled through their index (three.js only accepts non-indexed ones): the distance is stored
+// per vertex in index order, so shared vertices keep the last value written.
+static void writeLineDistances(BufferGeometry& g, bool segments) {
+    const BufferAttribute* p = g.position;
+    if (!p) return;
+    int n = g.index ? g.index->count : p->count;
+    auto vid = [&](int i) { return g.index ? (int)g.index->getIndex(i) : i; };
+    auto attr = std::make_shared<Float32BufferAttribute>(p->count, 1);
+    float* d = attr->floats();
+    auto pos = [&](int v) { return Vector3(p->getX(v), p->getY(v), p->getZ(v)); };
+    if (segments) {
+        float prev = 0;
+        for (int i = 0; i + 1 < n; i += 2) {
+            int a = vid(i), b = vid(i + 1);
+            d[a] = i == 0 ? 0 : prev;
+            d[b] = d[a] + pos(a).distanceTo(pos(b));
+            prev = d[b];
+        }
+    } else if (n > 0) {
+        d[vid(0)] = 0;
+        float acc = 0;
+        for (int i = 1; i < n; i++) {
+            acc += pos(vid(i - 1)).distanceTo(pos(vid(i)));
+            d[vid(i)] = acc;
+        }
+    }
+    g.setAttribute("lineDistance", attr);
+}
+
+Line& Line::computeLineDistances() {
+    if (geometry) writeLineDistances(*geometry, false);
+    return *this;
+}
+
+Line& LineSegments::computeLineDistances() {
+    if (geometry) writeLineDistances(*geometry, true);
+    return *this;
+}
+
 }  // namespace three

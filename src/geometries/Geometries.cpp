@@ -3,7 +3,10 @@
 #include "three/geometries/Geometries.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <map>
 #include <set>
+#include <string>
 
 namespace three {
 
@@ -494,6 +497,63 @@ WireframeGeometry::WireframeGeometry(const BufferGeometry& g) {
         addEdge(b, c);
         addEdge(c, a);
     }
+    setAttribute("position", std::make_shared<Float32BufferAttribute>(pos, 3));
+}
+
+// three.js EdgesGeometry: vertices keyed by quantized position, an edge is kept when it bounds
+// one face only or the normals of its two faces differ by more than thresholdAngle.
+EdgesGeometry::EdgesGeometry(const BufferGeometry& g, float thresholdAngle) {
+    type = "EdgesGeometry";
+    const BufferAttribute* p = g.position;
+    if (!p) return;
+    const float precision = 1e4f;
+    float thresholdDot = std::cos(MathUtils::DEG2RAD * thresholdAngle);
+    struct Edge { Vector3 a, b, n; bool used; };
+    std::map<std::string, Edge> edges;
+    std::vector<float> pos;
+    auto key = [&](const Vector3& v) {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "%ld,%ld,%ld", std::lround(v.x * precision), std::lround(v.y * precision), std::lround(v.z * precision));
+        return std::string(buf);
+    };
+    int n = g.index ? g.index->count : p->count;
+    for (int i = 0; i + 2 < n; i += 3) {
+        Vector3 v[3];
+        for (int k = 0; k < 3; k++) {
+            int id = g.index ? (int)g.index->getIndex(i + k) : i + k;
+            v[k].set(p->getX(id), p->getY(id), p->getZ(id));
+        }
+        Vector3 nrm;
+        nrm.crossVectors(v[2] - v[1], v[0] - v[1]);
+        if (nrm.lengthSq() < 1e-20f) continue;  // degenerate
+        nrm.normalize();
+        std::string h[3] = {key(v[0]), key(v[1]), key(v[2])};
+        if (h[0] == h[1] || h[1] == h[2] || h[2] == h[0]) continue;
+        for (int k = 0; k < 3; k++) {
+            int k2 = (k + 1) % 3;
+            std::string fwd = h[k] + "_" + h[k2], rev = h[k2] + "_" + h[k];
+            auto it = edges.find(rev);
+            if (it != edges.end() && !it->second.used) {
+                if (nrm.dot(it->second.n) <= thresholdDot) {
+                    for (const Vector3* q : {&v[k], &v[k2]}) {
+                        pos.push_back(q->x);
+                        pos.push_back(q->y);
+                        pos.push_back(q->z);
+                    }
+                }
+                it->second.used = true;
+            } else if (edges.find(fwd) == edges.end()) {
+                edges[fwd] = Edge{v[k], v[k2], nrm, false};
+            }
+        }
+    }
+    for (auto& e : edges)
+        if (!e.second.used)
+            for (const Vector3* q : {&e.second.a, &e.second.b}) {
+                pos.push_back(q->x);
+                pos.push_back(q->y);
+                pos.push_back(q->z);
+            }
     setAttribute("position", std::make_shared<Float32BufferAttribute>(pos, 3));
 }
 

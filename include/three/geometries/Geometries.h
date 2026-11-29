@@ -110,4 +110,14 @@ public:
     static Ptr<WireframeGeometry> create(const BufferGeometry& g) { return std::make_shared<WireframeGeometry>(g); }
 };
 
+// Edges between faces meeting at more than thresholdAngle degrees, plus open edges, as line pairs
+// (three.js EdgesGeometry; vertices merged by position).
+class EdgesGeometry : public BufferGeometry {
+public:
+    explicit EdgesGeometry(const BufferGeometry& geometry, float thresholdAngle = 1);
+    static Ptr<EdgesGeometry> create(const BufferGeometry& g, float thresholdAngle = 1) {
+        return std::make_shared<EdgesGeometry>(g, thresholdAngle);
+    }
+};
+
 }  // namespace three

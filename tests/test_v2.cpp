@@ -304,3 +304,32 @@ TEST(shaderlib_prefix_and_chunks) {
     ShaderLib::buildSources(false, "", {}, "void main() { gl_Position = vec4(0.0); }\n", "void main() { gl_FragColor = vec4(1.0); }\n", vs2, fs2, &err);
     CHECK(vs == vs2 && fs == fs2);
 }
+
+#include <three/objects/Mesh.h>
+
+TEST(line_distances_and_edges) {
+    auto g = BufferGeometry::create();
+    g->setAttribute("position", std::make_shared<Float32BufferAttribute>(std::vector<float>{0, 0, 0, 3, 0, 0, 3, 4, 0, 0, 4, 0}, 3));
+    auto line = Line::create(g, LineDashedMaterial::create());
+    line->computeLineDistances();
+    auto d = g->getAttribute("lineDistance");
+    CHECK(d != nullptr);
+    CHECK_NEAR(d->getX(0), 0, 1e-6);
+    CHECK_NEAR(d->getX(1), 3, 1e-6);
+    CHECK_NEAR(d->getX(2), 7, 1e-6);
+    CHECK_NEAR(d->getX(3), 10, 1e-6);
+    // LineSegments: pairs (0,1) (2,3), the second continues from the first's end
+    auto g2 = g->clone();
+    auto segs = LineSegments::create(g2, LineDashedMaterial::create());
+    segs->computeLineDistances();
+    auto d2 = g2->getAttribute("lineDistance");
+    CHECK_NEAR(d2->getX(1), 3, 1e-6);
+    CHECK_NEAR(d2->getX(2), 3, 1e-6);
+    CHECK_NEAR(d2->getX(3), 6, 1e-6);
+    CHECK(LineDashedMaterial::create()->type == MaterialType::LineDashed);
+    // EdgesGeometry of a box: the 12 edges (coplanar triangle diagonals dropped)
+    auto e = EdgesGeometry::create(*BoxGeometry::create(1, 1, 1));
+    CHECK_EQ(e->position->count, 24);
+    auto e2 = EdgesGeometry::create(*SphereGeometry::create(1, 8, 6), 60);
+    CHECK(e2->position->count < WireframeGeometry::create(*SphereGeometry::create(1, 8, 6))->position->count);
+}

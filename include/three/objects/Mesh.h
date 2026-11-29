@@ -181,11 +181,15 @@ public:
     // Segment endpoints (vertex indices) for the draw mode: strip, pairs or loop.
     int segmentCount() const;
     void segment(int i, int& a, int& b) const;
+    // "lineDistance" attribute (distance along the line from its first vertex) for
+    // LineDashedMaterial (three.js Line.computeLineDistances; non-indexed geometries).
+    virtual Line& computeLineDistances();
 };
 
 class LineSegments : public Line {
 public:
     LineSegments(const Ptr<BufferGeometry>& g, const Ptr<Material>& m) : Line(g, m) { type = ObjectType::LineSegments; }
+    Line& computeLineDistances() override;  // distances restart per segment pair
     static Ptr<LineSegments> create(const Ptr<BufferGeometry>& g, const Ptr<Material>& m) { return std::make_shared<LineSegments>(g, m); }
     Ptr<Object3D> clone(bool recursive = true) const override;
 };

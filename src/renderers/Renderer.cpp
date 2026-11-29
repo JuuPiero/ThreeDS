@@ -1854,11 +1854,57 @@ struct Renderer::Impl {
         return q;
     }
 
+    struct Dash {
+        Vector3 a, b;
+        int ia, ib;
+    };
+    std::vector<Dash> dashes;
     void drawLines(Line& line, const Material& m, const Camera& cam) {
         const BufferGeometry& g = *line.geometry;
-        float lw = m.type == MaterialType::LineBasic ? static_cast<const LineBasicMaterial&>(m).linewidth : 1.0f;
+        bool lineMat = m.type == MaterialType::LineBasic || m.type == MaterialType::LineDashed;
+        float lw = lineMat ? static_cast<const LineBasicMaterial&>(m).linewidth : 1.0f;
         int segs = line.segmentCount();
         const BufferAttribute* pos = g.position;
+        Ptr<BufferAttribute> dist = m.type == MaterialType::LineDashed ? g.getAttribute("lineDistance") : nullptr;
+        if (dist) {
+            // dashes: each segment cut into the pieces where mod(scale * lineDistance, dash + gap) < dash
+            const LineDashedMaterial& dm = static_cast<const LineDashedMaterial&>(m);
+            float period = dm.dashSize + dm.gapSize;
+            dashes.clear();
+            for (int i = 0; i < segs && period > 0 && dm.dashSize > 0; i++) {
+                int ia, ib;
+                line.segment(i, ia, ib);
+                Vector3 a(pos->getX(ia), pos->getY(ia), pos->getZ(ia)), b(pos->getX(ib), pos->getY(ib), pos->getZ(ib));
+                float da = dist->getX(ia) * dm.scale, db = dist->getX(ib) * dm.scale;
+                float lo = std::fmin(da, db), hi = std::fmax(da, db);
+                if (hi - lo < 1e-9f) continue;
+                float k0 = std::floor(lo / period) * period;
+                for (float k = k0; k < hi && dashes.size() < 16383; k += period) {
+                    float s0 = std::fmax(lo, k), s1 = std::fmin(hi, k + dm.dashSize);
+                    if (s1 <= s0) continue;
+                    float t0 = (s0 - da) / (db - da), t1 = (s1 - da) / (db - da);
+                    Dash d;
+                    d.a = a + (b - a) * t0;
+                    d.b = a + (b - a) * t1;
+                    d.ia = ia;
+                    d.ib = ib;
+                    dashes.push_back(d);
+                }
+            }
+            int q = buildLineQuads((int)dashes.size(), line.modelViewMatrix, cam.projectionMatrix, lw, m.color, m.opacity, m.vertexColors, g.color,
+                                   [&](int i, Vector3& a, Vector3& b, int& ia, int& ib) {
+                                       const Dash& d = dashes[(size_t)i];
+                                       a = d.a;
+                                       b = d.b;
+                                       ia = d.ia;
+                                       ib = d.ib;
+                                   });
+            setMaterial(m, false, true, true, nullptr, true);
+            setCull(0);
+            loadModelView(Matrix4());
+            drawScratch(q, false, 1);
+            return;
+        }
         int q = buildLineQuads(segs, line.modelViewMatrix, cam.projectionMatrix, lw, m.color, m.opacity, m.vertexColors, g.color,
                                [&](int i, Vector3& a, Vector3& b, int& ia, int& ib) {
                                    line.segment(i, ia, ib);

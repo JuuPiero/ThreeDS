@@ -30,7 +30,7 @@ namespace three {
 
 enum class MaterialType : uint8_t {
     MeshBasic, MeshLambert, MeshPhong, MeshToon, MeshStandard, MeshPhysical, MeshNormal,
-    Sprite, Points, LineBasic, Shader, RawShader,
+    Sprite, Points, LineBasic, Shader, RawShader, LineDashed,
 };
 
 enum StencilFunc : uint8_t { NeverStencilFunc = 0, LessStencilFunc, EqualStencilFunc, LessEqualStencilFunc, GreaterStencilFunc,
@@ -261,6 +261,28 @@ public:
     }
     float linewidth = 1;
     Ptr<Material> clone() const override { return std::make_shared<LineBasicMaterial>(*this); }
+
+protected:
+    explicit LineBasicMaterial(MaterialType t) : Material(t) {}
+};
+
+// Dashed lines (three.js LineDashedMaterial): needs the geometry's "lineDistance" attribute
+// (line.computeLineDistances()); dashes are cut on the CPU like the line quads.
+class LineDashedMaterial : public LineBasicMaterial {
+public:
+    LineDashedMaterial() : LineBasicMaterial(MaterialType::LineDashed) {}
+    explicit LineDashedMaterial(const Color& c, float dash = 3, float gap = 1) : LineDashedMaterial() {
+        color = c;
+        dashSize = dash;
+        gapSize = gap;
+    }
+    static Ptr<LineDashedMaterial> create(const Color& c = Color(1, 1, 1), float dash = 3, float gap = 1) {
+        return std::make_shared<LineDashedMaterial>(c, dash, gap);
+    }
+    float scale = 1;
+    float dashSize = 3;
+    float gapSize = 1;
+    Ptr<Material> clone() const override { return std::make_shared<LineDashedMaterial>(*this); }
 };
 
 // ---------------------------------------------------------------------------- ShaderMaterial
