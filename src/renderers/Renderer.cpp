@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <unordered_map>
 #include "three/core/Raycaster.h"
 #include "three/extras/RenderUtils.h"
 #include "three/materials/ShaderLib.h"
@@ -1100,12 +1101,19 @@ struct Renderer::Impl {
                     Vector3 d = wp;
                     d.normalize();
                     d.transformDirection(view);
+                    // three.js: irradiance = mix(ground, sky, 0.5 * n.y + 0.5), linear in n.y. Here: ambient = the
+                    // average (exact for horizontal normals: the sides of objects) + a Lambert light from the sky
+                    // side adding (sky - average) and one from the ground side adding (ground - average) — light
+                    // colors can't be negative, so the darker side gets the average (only faces looking towards
+                    // it are too bright; the old min(sky, ground) ambient left every vertical face at the ground
+                    // color)
                     float up[3], down[3];
                     bool anyUp = false, anyDown = false;
                     for (int c = 0; c < 3; c++) {
-                        ambient[c] += std::fmin(sky[c], gnd[c]);
-                        up[c] = std::fmax(0.0f, sky[c] - gnd[c]);
-                        down[c] = std::fmax(0.0f, gnd[c] - sky[c]);
+                        float avg = 0.5f * (sky[c] + gnd[c]);
+                        ambient[c] += avg;
+                        up[c] = std::fmax(0.0f, sky[c] - avg);
+                        down[c] = std::fmax(0.0f, gnd[c] - avg);
                         anyUp |= up[c] > 0;
                         anyDown |= down[c] > 0;
                     }
@@ -1480,7 +1488,12 @@ struct Renderer::Impl {
             if (perObjectLights && curObject) selectLights(*curObject);
             setShadowLight(shl ? shl->light : nullptr);
         }
-        if (planarActive && curObject && curObject->receiveShadow && !forceUnlit) markPlanarReceiver();
+        if (planarActive && curObject && !forceUnlit) {
+            if (curObject->receiveShadow) markPlanarReceiver();
+            // drawn over a receiver (an object standing on the ground): its pixels are no longer the ground's,
+            // or the flattened shadow would darken them where their depth is close to the plane
+            else if (!m.stencilWrite) clearPlanarReceiver();
+        }
         applyTev(p);
         currentUnits = unit;
     }
@@ -1808,9 +1821,11 @@ struct Renderer::Impl {
     // Draws a range of geometry with VBOs; `positions` / `normals`: optional CPU arrays
     // (skinned meshes) replacing the geometry's.
     void drawGeometry(BufferGeometry& g, int start, int count, const float* positions, const float* normals, bool useColors,
-                      int texUnits) {
+                      int texUnits, bool positionsBound = false) {
         BufferAttribute* pos = g.position;
-        if (positions) {
+        if (positionsBound) {
+            // streamPositions() set the vertex pointer
+        } else if (positions) {
             bindArrayBuffer(0);
             glVertexPointer(3, GL_FLOAT, 0, positions);
         } else {
@@ -3332,8 +3347,10 @@ struct Renderer::Impl {
         sm.depthWrite = false;
         sm.side = DoubleSide;
         sm.polygonOffset = true;
-        sm.polygonOffsetFactor = -1;
-        sm.polygonOffsetUnits = -4;
+        // units only: a slope factor makes Opengl3DS expand every triangle on the CPU (~3.5 µs per vertex: a
+        // flattened sphere cost 5 ms); the shadow lies exactly on the plane, so a constant offset is enough
+        sm.polygonOffsetFactor = 0;
+        sm.polygonOffsetUnits = -8;
         sm.stencilWrite = true;
         sm.stencilFunc = EqualStencilFunc;
         sm.stencilRef = 0x80;
@@ -3354,7 +3371,15 @@ struct Renderer::Impl {
             // the light must be on the positive side of the plane
             if (plane.x * L.x + plane.y * L.y + plane.z * L.z + plane.w * L.w <= 0) continue;
             Matrix4 S = RenderUtils::planarShadowMatrix(plane, L);
-            sm.opacity = sat(r->shadowMap.planarOpacity * (l->shadow ? l->shadow->intensity : 1.0f));
+            if (r->shadowMap.planarMultiply) {
+                sm.color = r->shadowMap.planarColor;
+                sm.blending = MultiplyBlending;
+                sm.opacity = 1;
+            } else {
+                sm.color = Color(0, 0, 0);
+                sm.blending = NormalBlending;
+                sm.opacity = sat(r->shadowMap.planarOpacity * (l->shadow ? l->shadow->intensity : 1.0f));
+            }
             setMaterial(sm, false, false, false, nullptr, true);
             // Flattened on the CPU into world space (divided by w): the PICA's W-buffer depth is
             // only right for modelviews with w = 1, and the projection onto the plane is projective
@@ -3371,39 +3396,208 @@ struct Renderer::Impl {
                     mesh.applyMorphTargets();
                     if (!mesh.morphedPositions.empty()) sp = mesh.morphedPositions.data();
                 }
+                // a still mesh (same world matrix, light, plane and geometry as last frame): its triangles again
+                PlanarCache* pc = nullptr;
+                if (!sp && !mesh.isInstancedMesh()) {
+                    if (planarCache.size() > 1024) planarCache.clear();
+                    pc = &planarCache[&mesh];
+                    float key[24];
+                    std::memcpy(key, mesh.matrixWorld.elements, 16 * sizeof(float));
+                    key[16] = L.x, key[17] = L.y, key[18] = L.z, key[19] = L.w;
+                    key[20] = plane.x, key[21] = plane.y, key[22] = plane.z, key[23] = plane.w;
+                    uint32_t iv = mesh.geometry->index ? mesh.geometry->index->version() : 0;
+                    if (pc->geometry == mesh.geometry.get() && pc->posVersion == pos->version() && pc->idxVersion == iv && std::memcmp(pc->key, key, sizeof key) == 0) {
+                        planarSoup.insert(planarSoup.end(), pc->soup.begin(), pc->soup.end());
+                        if (planarSoup.size() >= 9000 * 3) {
+                            drawSoup(planarSoup.data(), (int)(planarSoup.size() / 3));
+                            planarSoup.clear();
+                        }
+                        continue;
+                    }
+                    pc->geometry = mesh.geometry.get(), pc->posVersion = pos->version(), pc->idxVersion = iv;
+                    std::memcpy(pc->key, key, sizeof key);
+                }
                 int n = pos->count;
                 if ((int)planarPos.size() < n * 3) planarPos.resize((size_t)n * 3);
-                auto flatten = [&](const Matrix4& world) {
-                    Matrix4 M;
-                    M.multiplyMatrices(S, world);
+                // positions read straight from the float array (getX / getY / getZ per vertex cost ~5 ms per sphere)
+                const float* src = sp;
+                int stride = 3;
+                if (!src && pos->type == AttributeType::Float32 && !pos->normalized && pos->itemSize >= 3) src = pos->floats(), stride = pos->itemSize;
+                // Each caster's triangles that face the light, flattened into one triangle list (only those: the
+                // back half of a closed mesh lands on the same pixels, and overlapping triangles cost fill — a
+                // flattened sphere drew every pixel of its shadow many times). Instances of an InstancedMesh share
+                // the list (one draw per ~3000 triangles instead of one per instance).
+                const BufferAttribute* idx = mesh.geometry->index.get();
+                int tri = idx ? idx->count : n;
+                // indices as ints once (getX per index is the generic path)
+                if ((int)planarIdx.size() < tri) planarIdx.resize((size_t)tri);
+                for (int k = 0; k < tri; k++)
+                    planarIdx[(size_t)k] = !idx ? k
+                        : idx->type == AttributeType::Uint16 ? (int)idx->array<uint16_t>()[k]
+                        : idx->type == AttributeType::Uint32 ? (int)idx->array<uint32_t>()[k]
+                        : idx->type == AttributeType::Uint8 ? (int)idx->array<uint8_t>()[k] : (int)idx->getX(k);
+                // object-space face normals (cached per geometry while its positions / indices don't change;
+                // skinned / morphed positions: computed for this draw)
+                const float* fn = nullptr;
+                {
+                    std::vector<float>* dst = &planarFaceTmp;
+                    bool fresh = true;
+                    if (!sp) {
+                        FaceNormals& c = faceNormals[mesh.geometry.get()];
+                        uint32_t iv = idx ? idx->version() : 0;
+                        fresh = c.posVersion != pos->version() || c.idxVersion != iv || (int)c.n.size() != tri;
+                        c.posVersion = pos->version(), c.idxVersion = iv;
+                        dst = &c.n;
+                    }
+                    if (fresh) {
+                        dst->resize((size_t)tri);
+                        for (int k = 0; k + 2 < tri; k += 3) {
+                            float v[3][3];
+                            for (int c = 0; c < 3; c++) {
+                                int i = planarIdx[(size_t)k + c];
+                                const float* q = src ? src + (size_t)i * stride : nullptr;
+                                v[c][0] = q ? q[0] : pos->getX(i), v[c][1] = q ? q[1] : pos->getY(i), v[c][2] = q ? q[2] : pos->getZ(i);
+                            }
+                            float ax = v[1][0] - v[0][0], ay = v[1][1] - v[0][1], az = v[1][2] - v[0][2];
+                            float bx = v[2][0] - v[0][0], by = v[2][1] - v[0][1], bz = v[2][2] - v[0][2];
+                            float* o = &(*dst)[(size_t)k];
+                            o[0] = ay * bz - az * by, o[1] = az * bx - ax * bz, o[2] = ax * by - ay * bx;
+                        }
+                    }
+                    fn = dst->data();
+                }
+                // M = S * world (the flattening); world = the caster's (instance's) matrix
+                auto flatten = [&](const Matrix4& M, const Matrix4& world) {
                     const float* e = M.elements;
+                    const float* wm = world.elements;
+                    // world normal of a triangle = cof(world 3x3) * object normal (also right for mirrored matrices:
+                    // it is the cross product of the world edges), so the triangle faces the light when
+                    // n_obj . (cof^T toLight) > 0 — directional: toLight = L.xyz for every triangle (computed once
+                    // here instead of inverting the matrix); point / spot: L.xyz - world * p0 per triangle
+                    const float c00 = wm[5] * wm[10] - wm[9] * wm[6], c01 = wm[8] * wm[6] - wm[4] * wm[10], c02 = wm[4] * wm[9] - wm[8] * wm[5];
+                    const float c10 = wm[9] * wm[2] - wm[1] * wm[10], c11 = wm[0] * wm[10] - wm[8] * wm[2], c12 = wm[8] * wm[1] - wm[0] * wm[9];
+                    const float c20 = wm[1] * wm[6] - wm[5] * wm[2], c21 = wm[4] * wm[2] - wm[0] * wm[6], c22 = wm[0] * wm[5] - wm[4] * wm[1];
+                    // (cij = cofactor of the element at row i, column j; world normal_i = sum_j cij n_j)
+                    auto cofT = [&](float x, float y, float z, float* o) {
+                        o[0] = c00 * x + c10 * y + c20 * z;
+                        o[1] = c01 * x + c11 * y + c21 * z;
+                        o[2] = c02 * x + c12 * y + c22 * z;
+                    };
+                    float lo[4] = {0, 0, 0, L.w};
+                    if (L.w == 0) cofT(L.x, L.y, L.z, lo);
+                    const float sgn = 1.0f;
+                    // directional lights: an affine projection (w constant)
+                    bool affine = std::fabs(e[3]) + std::fabs(e[7]) + std::fabs(e[11]) < 1e-12f;
+                    float iw0 = 1.0f / (std::fabs(e[15]) < 1e-6f ? 1e-6f : e[15]);
                     for (int i = 0; i < n; i++) {
-                        float x = sp ? sp[i * 3] : pos->getX(i), y = sp ? sp[i * 3 + 1] : pos->getY(i), z = sp ? sp[i * 3 + 2] : pos->getZ(i);
-                        float w = e[3] * x + e[7] * y + e[11] * z + e[15];
-                        if (std::fabs(w) < 1e-6f) w = 1e-6f;
-                        float iw = 1.0f / w;
+                        const float* q = src ? src + (size_t)i * stride : nullptr;
+                        float x = q ? q[0] : pos->getX(i), y = q ? q[1] : pos->getY(i), z = q ? q[2] : pos->getZ(i);
+                        float iw = iw0;
+                        if (!affine) {
+                            float w = e[3] * x + e[7] * y + e[11] * z + e[15];
+                            if (std::fabs(w) < 1e-6f) w = 1e-6f;
+                            iw = 1.0f / w;
+                        }
                         float* o = &planarPos[(size_t)i * 3];
                         o[0] = (e[0] * x + e[4] * y + e[8] * z + e[12]) * iw;
                         o[1] = (e[1] * x + e[5] * y + e[9] * z + e[13]) * iw;
                         o[2] = (e[2] * x + e[6] * y + e[10] * z + e[14]) * iw;
                     }
-                    drawGeometry(*mesh.geometry, 0, -1, planarPos.data(), nullptr, false, 0);
+                    for (int k = 0; k + 2 < tri; k += 3) {
+                        int i0 = planarIdx[(size_t)k], i1 = planarIdx[(size_t)k + 1], i2 = planarIdx[(size_t)k + 2];
+                        const float* nn = fn + k;
+                        float f = nn[0] * lo[0] + nn[1] * lo[1] + nn[2] * lo[2];
+                        if (lo[3] != 0) {
+                            const float* q = src ? src + (size_t)i0 * stride : nullptr;
+                            float x = q ? q[0] : pos->getX(i0), y = q ? q[1] : pos->getY(i0), z = q ? q[2] : pos->getZ(i0);
+                            float px = wm[0] * x + wm[4] * y + wm[8] * z + wm[12], py = wm[1] * x + wm[5] * y + wm[9] * z + wm[13],
+                                  pz = wm[2] * x + wm[6] * y + wm[10] * z + wm[14];
+                            float t[3];
+                            cofT(L.x - px, L.y - py, L.z - pz, t);
+                            f = nn[0] * t[0] + nn[1] * t[1] + nn[2] * t[2];
+                        }
+                        if (f * sgn <= 0) continue;
+                        const float* o0 = &planarPos[(size_t)i0 * 3];
+                        const float* o1 = &planarPos[(size_t)i1 * 3];
+                        const float* o2 = &planarPos[(size_t)i2 * 3];
+                        planarSoup.insert(planarSoup.end(), {o0[0], o0[1], o0[2], o1[0], o1[1], o1[2], o2[0], o2[1], o2[2]});
+                    }
+                };
+                auto flush = [&]() {
+                    if (planarSoup.size() >= 9000 * 3) {
+                        drawSoup(planarSoup.data(), (int)(planarSoup.size() / 3));
+                        planarSoup.clear();
+                    }
                 };
                 if (mesh.isInstancedMesh()) {
                     InstancedMesh& im = static_cast<InstancedMesh&>(mesh);
-                    Matrix4 inst, world;
+                    Matrix4 inst, world, SW, M;
+                    SW.multiplyMatrices(S, im.matrixWorld);
+                    bool identity = im.matrixWorld.equals(Matrix4());
                     for (int i = 0; i < im.count; i++) {
                         im.getMatrixAt(i, inst);
-                        world.multiplyMatrices(im.matrixWorld, inst);
-                        flatten(world);
+                        if (identity) world = inst;  // (Pia's instanced groups sit at the origin)
+                        else world.multiplyMatrices(im.matrixWorld, inst);
+                        M.multiplyMatrices(SW, inst);
+                        flatten(M, world);
+                        flush();
                     }
-                    continue;
+                } else {
+                    size_t start = planarSoup.size();
+                    Matrix4 M;
+                    M.multiplyMatrices(S, mesh.matrixWorld);
+                    flatten(M, mesh.matrixWorld);
+                    if (pc) pc->soup.assign(planarSoup.begin() + (ptrdiff_t)start, planarSoup.end());
+                    flush();
                 }
-                flatten(mesh.matrixWorld);
+            }
+            if (!planarSoup.empty()) {
+                drawSoup(planarSoup.data(), (int)(planarSoup.size() / 3));
+                planarSoup.clear();
             }
         }
     }
-    std::vector<float> planarPos;
+    std::vector<float> planarPos, planarSoup, planarFaceTmp;
+    struct FaceNormals {
+        uint32_t posVersion = ~0u, idxVersion = ~0u;
+        std::vector<float> n;  // per triangle (at its first index slot): object-space normal, unnormalized
+    };
+    std::unordered_map<const BufferGeometry*, FaceNormals> faceNormals;
+    struct PlanarCache {
+        const BufferGeometry* geometry = nullptr;
+        uint32_t posVersion = ~0u, idxVersion = ~0u;
+        float key[24] = {};
+        std::vector<float> soup;  // the flattened light-facing triangles
+    };
+    std::unordered_map<const Mesh*, PlanarCache> planarCache;
+    std::vector<int> planarIdx;
+    // CPU-made positions (planar shadows) in a buffer object: client arrays go through Opengl3DS's per-frame ring
+    GLuint streamVbo = 0;
+    void streamPositions(const float* p, int verts) {
+        if (!streamVbo) glGenBuffers(1, &streamVbo);
+        bindArrayBuffer(streamVbo);
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)verts * 12, p, GL_STREAM_DRAW);  // new storage each time (orphaning)
+        glVertexPointer(3, GL_FLOAT, 0, nullptr);
+    }
+    // a client-array triangle list (positions only)
+    void drawSoup(const float* p, int verts) {
+        if (verts < 3) return;
+        streamPositions(p, verts);
+        enableArray(GL_VERTEX_ARRAY, arrVertex, true);
+        enableArray(GL_NORMAL_ARRAY, arrNormal, false);
+        enableArray(GL_COLOR_ARRAY, arrColor, false);
+        for (int u = 0; u < 3; u++) enableTc(u, false);
+        glDrawArrays(GL_TRIANGLES, 0, verts - verts % 3);
+        countDraw(verts, 0);
+    }
+    void clearPlanarReceiver() {
+        glEnable(GL_STENCIL_TEST);
+        glStencilFunc(GL_ALWAYS, 0, 0xFF);
+        glStencilMask(0x80);
+        glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+        stencilOn = 1;
+        stencilKey = ~0u;
+    }
     // Receivers of planar shadows mark the stencil buffer (0x80) where they are drawn.
     void markPlanarReceiver() {
         glEnable(GL_STENCIL_TEST);

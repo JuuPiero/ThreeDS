@@ -220,8 +220,8 @@ Custom + `blendSrc/Dst/Equation`), `premultipliedAlpha`, `vertexColors`, `fog`, 
   `viewMatrix`, `normalMatrix`, `cameraPosition`; thuộc tính theo tên `position`, `normal`, `uv`,
   `uv1`, `color`, `skinIndex`, `skinWeight`; `lights = true` bật fragment lighting.
 
-**Ánh sáng**: `AmbientLight`, `HemisphereLight` (xấp xỉ: màu tối hơn làm ambient + đèn hướng mang
-phần chênh lệch, đúng ở hai cực), `DirectionalLight` (+ `target`), `PointLight` và `SpotLight` với
+**Ánh sáng**: `AmbientLight`, `HemisphereLight` (xấp xỉ: trung bình trời / đất làm ambient + đèn hướng
+mang phần chênh lệch: đúng ở mặt ngang, mặt đứng và phía sáng hơn; mặt quay về phía tối hơn nhận màu trung bình), `DirectionalLight` (+ `target`), `PointLight` và `SpotLight` với
 công thức suy giảm `distance` / `decay` và nón `angle` / `penumbra` của three.js nướng vào bảng tra
 (LUT) của PICA. Tối đa 8 đèn mỗi lần vẽ: nếu cảnh có nhiều hơn, renderer chọn 8 đèn ảnh hưởng nhất
 cho từng vật (đèn hướng / bán cầu trước, rồi theo cường độ / khoảng cách) — xem `examples/many_lights`.
@@ -307,6 +307,11 @@ ngược nhau), một vertex shader picasso của thư viện quay nó theo mode
 - `shadowMap.type = PlanarShadowMap` (mở rộng của ThreeDS, **đã kiểm tra**): vật đổ bóng được ép
   xuống mặt phẳng `shadowMap.plane` (mặc định y = 0) từ mỗi đèn đổ bóng (kể cả PointLight), pha tối
   với `planarOpacity × shadow.intensity` chỉ ở nơi có vật `receiveShadow` (stencil, không tối hai lần).
+  `shadowMap.planarMultiply = true` + `planarColor`: nhân màu nơi có bóng với `planarColor` (ví dụ ambient /
+  (ambient + đèn) từng kênh: bóng giữ phần ánh sáng môi trường như shadow map). Chỉ các tam giác quay về
+  phía đèn được ép (một lớp cho vật lồi); instance của InstancedMesh gộp chung một danh sách tam giác; vật
+  đứng yên dùng lại kết quả của frame trước. Vật không nhận bóng xoá dấu stencil chỗ nó vẽ (bóng không đè lên
+  chân vật đứng trên mặt phẳng).
 
 **Điểm / đường**: `LineDashedMaterial` (`dashSize`, `gapSize`, `scale`) + `computeLineDistances()`
 (Line / LineSegments / LineLoop), `EdgesGeometry`; `PointsMaterial` (`size`, `sizeAttenuation`, `map`),

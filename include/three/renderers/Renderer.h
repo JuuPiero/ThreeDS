@@ -74,6 +74,10 @@ public:
         bool needsUpdate = false;
         Plane plane{Vector3(0, 1, 0), 0};
         float planarOpacity = 0.5f;
+        // planarMultiply: the shadow multiplies the receiver's color by planarColor (e.g. ambient / (ambient +
+        // light) per channel: the shadow keeps the ambient light, like a shadow map) instead of blending black
+        bool planarMultiply = false;
+        Color planarColor{0, 0, 0};
     } shadowMap;
 
     struct Info {

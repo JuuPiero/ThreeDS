@@ -65,8 +65,10 @@ third_party/                    stb_image.h, font8x8_basic.h
 - **Toon**: material diffuse = 0, specular = color, D0 LUT over L.N = gradient (glMaterialLut3DS
   disables clamp-highlights so the dark side keeps the ramp value); stage 0 = ADD_MULTIPLY(FRAG_PRIMARY,
   FRAG_SECONDARY, PRIMARY).
-- **Hemisphere**: ambient += min(sky, ground) per channel, plus directional slots (up: max(0, sky -
-  ground), down: max(0, ground - sky)). Exact at the poles, darker at the equator.
+- **Hemisphere**: ambient += (sky + ground) / 2 per channel, plus directional slots (up: max(0, sky - avg),
+  down: max(0, ground - avg)) = three.js's mix(ground, sky, 0.5 n.y + 0.5) for horizontal normals and
+  the brighter side; faces towards the darker side get the average (light colors can't be negative). The
+  old min(sky, ground) ambient left vertical faces at the ground color (Pia 3DS cubes looked yellow).
 - **> 8 light slots**: `selectLights` per draw (directional always, point / spot by strength / (1 + d^2));
   slots are eye-space data uploaded with an identity modelview.
 - **Lit material state is compared by value** (`litKey`), not by version: three.js treats colors as
@@ -155,7 +157,12 @@ third_party/                    stb_image.h, font8x8_basic.h
   `selectLights`, which setMaterial now does itself). Unverifiable in this Citra (no interlock):
   the map reads back as one uniform value. PlanarShadowMap: receivers write stencil 0x80 (setMaterial
   overrides their stencil state), casters are flattened on the CPU (positions divided by w, drawn with
-  the plain view matrix) and blended where the stencil is 0x80 (INCR → no double darkening).
+  the plain view matrix) and blended where the stencil is 0x80 (INCR → no double darkening). Only
+  light-facing triangles (cached object-space face normals per geometry, cofactor test), all casters in
+  one triangle list through a stream VBO (`drawSoup`; client arrays go through Opengl3DS's frame ring),
+  still meshes reuse last frame's list (`planarCache`). Non-receivers clear bit 0x80 where they draw.
+  The shadow material uses a units-only polygon offset: a slope factor makes Opengl3DS expand every
+  triangle on the CPU (~3.5 µs per vertex). `planarMultiply` = MultiplyBlending by `planarColor`.
 - **Dashes**: segments cut into dash pieces on the CPU (scratch `dashes`), then the usual line quads.
 - **Morph targets**: `Mesh::applyMorphTargets` (pure, cached by weights + versions) runs in
   projectObject for visible meshes (and before skinning for SkinnedMesh); draw paths pass
