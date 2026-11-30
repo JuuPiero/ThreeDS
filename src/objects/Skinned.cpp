@@ -1,6 +1,7 @@
 // ThreeDS - Bone, Skeleton, SkinnedMesh (CPU skinning). Ported from three.js (src/objects/Skeleton.js,
 // SkinnedMesh.js, Bone.js), Copyright 2010-2026 three.js authors, MIT License.
 #include <cmath>
+#include <cstring>
 #include "three/core/Raycaster.h"
 #include "three/objects/Mesh.h"
 
@@ -234,6 +235,7 @@ static void skinLoop(int n, const float* pos, const float* nrm, const IndexT* id
 }
 
 void SkinnedMesh::updateSkinning() {
+    if (skinningCache_) skinningCache_->valid = false;
     if (!skeleton || !geometry || !geometry->position || !geometry->skinIndex || !geometry->skinWeight) return;
     BufferAttribute* pos = geometry->position;
     BufferAttribute* nrm = geometry->normal;
@@ -294,6 +296,45 @@ void SkinnedMesh::updateSkinning() {
     skinnedFrame = skeleton->frame;
 }
 
+bool SkinnedMesh::updateSkinningForRender() {
+    if (!skeleton || !geometry || !geometry->position || !geometry->skinIndex || !geometry->skinWeight) {
+        if (skinningCache_) skinningCache_->valid = false;
+        return false;
+    }
+    if (!cacheSkinning) {
+        updateSkinning();
+        return true;
+    }
+
+    if (!skinningCache_) skinningCache_ = std::make_unique<SkinningCache>();
+    auto& cache = *skinningCache_;
+    const auto& bones = skeleton->boneMatrices;
+    auto attributeVersions = [&]() -> std::array<uint32_t, 4> {
+        return {geometry->position->version(), geometry->normal ? geometry->normal->version() : 0,
+                geometry->skinIndex->version(), geometry->skinWeight->version()};
+    };
+    if (cache.valid && cache.geometryId == geometry->id && cache.geometryVersion == geometry->version &&
+        cache.morphVersion == morphVersion_ && cache.attributes == attributeVersions() &&
+        std::memcmp(cache.bind.elements, bindMatrix.elements, sizeof(bindMatrix.elements)) == 0 &&
+        std::memcmp(cache.inverseBind.elements, bindMatrixInverse.elements, sizeof(bindMatrixInverse.elements)) == 0 &&
+        cache.boneMatrices.size() == bones.size() &&
+        (bones.empty() || std::memcmp(cache.boneMatrices.data(), bones.data(), bones.size() * sizeof(float)) == 0)) {
+        skinnedFrame = skeleton->frame;
+        return false;
+    }
+
+    updateSkinning();
+    cache.geometryId = geometry->id;
+    cache.geometryVersion = geometry->version;
+    cache.morphVersion = morphVersion_;
+    cache.attributes = attributeVersions();  // skinning can convert attributes to Float32
+    cache.bind = bindMatrix;
+    cache.inverseBind = bindMatrixInverse;
+    cache.boneMatrices = bones;
+    cache.valid = true;
+    return true;
+}
+
 void SkinnedMesh::raycast(const Raycaster& rc, std::vector<Intersection>& intersects) {
     if (!hasMaterial() || !geometry || !geometry->position) return;
     if (!boundingSphere) computeBoundingSphere();
@@ -316,6 +357,7 @@ Ptr<Object3D> SkinnedMesh::clone(bool recursive) const {
     m->bindMatrix = bindMatrix;
     m->bindMatrixInverse = bindMatrixInverse;
     m->skeleton = skeleton;
+    m->cacheSkinning = cacheSkinning;
     m->boundingBox = boundingBox;
     m->boundingSphere = boundingSphere;
     return m;

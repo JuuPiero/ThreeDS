@@ -2,6 +2,7 @@
 // LineSegments, LineLoop, Sprite. API ported from three.js (src/objects/*.js), Copyright
 // 2010-2026 three.js authors, MIT License.
 #pragma once
+#include <array>
 #include <map>
 #include <string>
 #include <vector>
@@ -75,6 +76,7 @@ public:
     Ptr<Object3D> clone(bool recursive = true) const override;
 
 protected:
+    uint32_t morphVersion_ = 0;
     void computeIntersections(const Raycaster& raycaster, std::vector<Intersection>& intersects, const class Ray& rayLocal,
                               int instanceId);
 };
@@ -180,8 +182,7 @@ public:
 };
 
 // Skinned mesh with CPU skinning (4 influences per vertex, matrix blending, normals skinned
-// too): updateSkinning() writes skinnedPositions / skinnedNormals in object space; the renderer
-// calls it once per frame for visible meshes.
+// too): updateSkinning() writes skinnedPositions / skinnedNormals in object space.
 class SkinnedMesh : public Mesh {
 public:
     SkinnedMesh(const Ptr<BufferGeometry>& g, const Ptr<Material>& m);
@@ -199,6 +200,9 @@ public:
     std::vector<float> skinnedNormals;
     uint32_t skinnedFrame = 0xFFFFFFFFu;
     Box3 skinnedBounds;                  // bounds of the last skinned positions
+    // Opt in when source attributes are immutable or edits mark needsUpdate, and morph buffers
+    // are managed by applyMorphTargets(). The renderer can then reuse skinning across frames.
+    bool cacheSkinning = false;
 
     void bind(const Ptr<Skeleton>& skeleton, const Matrix4* bindMatrix = nullptr);
     void pose();
@@ -210,12 +214,23 @@ public:
     Vector3& getVertexPosition(int index, Vector3& target) const override;
     // Skins every vertex from skeleton->boneMatrices (call skeleton->update() first).
     void updateSkinning();
+    // Renderer path after updating the skeleton and morphs. Returns true if skinning ran.
+    bool updateSkinningForRender();
     void raycast(const Raycaster& raycaster, std::vector<Intersection>& intersects) override;
     // Copy sharing the skeleton (three.js SkinnedMesh.clone); SkeletonUtils::clone rebinds a
     // cloned hierarchy to its own bones.
     Ptr<Object3D> clone(bool recursive = true) const override;
 
 private:
+    struct SkinningCache {
+        bool valid = false;
+        unsigned geometryId = 0;
+        uint32_t geometryVersion = 0, morphVersion = 0;
+        std::array<uint32_t, 4> attributes{};
+        Matrix4 bind, inverseBind;
+        std::vector<float> boneMatrices;
+    };
+    std::unique_ptr<SkinningCache> skinningCache_;
     std::vector<float> boneScratch_;     // 12 floats per bone (3x4 matrices)
 };
 

@@ -647,6 +647,7 @@ bool Mesh::applyMorphTargets() {
         morphedPositions.clear();
         morphedNormals.clear();
         morphKey_.clear();
+        morphVersion_++;
         return true;
     }
     const auto& targets = pit->second;
@@ -671,6 +672,7 @@ bool Mesh::applyMorphTargets() {
     for (size_t t = 0; t < nt; t++) any |= morphTargetInfluences[t] != 0;
     if (!any) {
         bool had = !morphedPositions.empty();
+        if (had || !morphedNormals.empty()) morphVersion_++;
         morphedPositions.clear();
         morphedNormals.clear();
         return had;
@@ -707,6 +709,7 @@ bool Mesh::applyMorphTargets() {
     blend(base, targets, morphedPositions);
     if (ntargets) blend(nbase, *ntargets, morphedNormals);
     else morphedNormals.clear();
+    morphVersion_++;
     return true;
 }
 

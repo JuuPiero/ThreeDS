@@ -186,3 +186,61 @@ TEST(skeleton_utils_clone) {
     CHECK_NEAR(c.skinnedPositions[0], 2, 1e-4);
     CHECK_NEAR(sm->skinnedPositions[0], 0, 1e-4);
 }
+
+TEST(skinned_mesh_reuses_only_current_vertices) {
+    auto g = BufferGeometry::create();
+    auto position = std::make_shared<Float32BufferAttribute>(std::vector<float>{1, 0, 0}, 3);
+    g->setAttribute("position", position);
+    g->setAttribute("normal", std::make_shared<Float32BufferAttribute>(std::vector<float>{0, 1, 0}, 3));
+    g->setAttribute("skinIndex", std::make_shared<Uint8BufferAttribute>(std::vector<uint8_t>{0, 0, 0, 0}, 4));
+    g->setAttribute("skinWeight", std::make_shared<Float32BufferAttribute>(std::vector<float>{1, 0, 0, 0}, 4));
+    auto mesh = SkinnedMesh::create(g, MeshBasicMaterial::create());
+    auto bone = Bone::create();
+    Matrix4 bind;
+    mesh->bind(Skeleton::create({bone}), &bind);
+    mesh->cacheSkinning = true;
+    auto render = [&]() {
+        bone->updateMatrixWorld();
+        mesh->skeleton->update();
+        mesh->applyMorphTargets();
+        return mesh->updateSkinningForRender();
+    };
+
+    CHECK(render());
+    CHECK(!render());
+    CHECK_EQ(mesh->skinnedFrame, mesh->skeleton->frame);
+    CHECK_NEAR(mesh->skinnedPositions[0], 1, 1e-5);
+    CHECK_NEAR(mesh->skinnedNormals[1], 1, 1e-5);
+
+    bone->position.x = 2;
+    CHECK(render());
+    CHECK_NEAR(mesh->skinnedBounds.min.x, 3, 1e-5);
+    mesh->position.x = 1;
+    mesh->updateMatrixWorld();
+    CHECK(render());
+    CHECK_NEAR(mesh->skinnedPositions[0], 2, 1e-5);
+
+    g->morphTargetsRelative = true;
+    g->morphAttributes["position"] = {std::make_shared<Float32BufferAttribute>(std::vector<float>{4, 0, 0}, 3)};
+    mesh->updateMorphTargets();
+    mesh->morphTargetInfluences[0] = 0.5f;
+    CHECK(mesh->applyMorphTargets());  // another caller can refresh morphs before rendering
+    CHECK(render());
+    CHECK_NEAR(mesh->skinnedPositions[0], 4, 1e-5);
+    CHECK(!render());
+    mesh->morphTargetInfluences[0] = 0;
+    CHECK(render());
+    CHECK_NEAR(mesh->skinnedPositions[0], 2, 1e-5);
+
+    position->setX(0, 3);
+    position->needsUpdate = true;
+    CHECK(render());
+    CHECK_NEAR(mesh->skinnedPositions[0], 4, 1e-5);
+    mesh->geometry = g->clone();
+    CHECK(render());
+
+    mesh->cacheSkinning = false;
+    mesh->geometry->position->floats()[0] = 6;
+    CHECK(render());
+    CHECK_NEAR(mesh->skinnedPositions[0], 7, 1e-5);
+}

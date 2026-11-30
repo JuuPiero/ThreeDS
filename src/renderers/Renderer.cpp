@@ -1802,7 +1802,7 @@ struct Renderer::Impl {
             sk.renderFrame_ = frameId;
         }
         bool morphed = sm.applyMorphTargets();  // morph first, then skin
-        if (sm.skinnedFrame != sk.frame || morphed) sm.updateSkinning();
+        if (sm.skinnedFrame != sk.frame || morphed) sm.updateSkinningForRender();
     }
 
     // ---------------------------------------------------------------- drawing
