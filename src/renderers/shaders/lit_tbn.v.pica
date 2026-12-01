@@ -54,10 +54,15 @@
 	mov r4, zeros
 	mov r4.xy, inuv.xy
 	mov r4.w, ones
-	dp4 outtc1.x, tm1[0], r4
-	dp4 outtc1.y, tm1[1], r4
-	dp4 outtc2.x, tm2[0], r4
-	dp4 outtc2.y, tm2[1], r4
+	; one full write per output register (the PICA hangs on hardware on partial / repeated output writes)
+	mov r0, zeros
+	dp4 r0.x, tm1[0], r4
+	dp4 r0.y, tm1[1], r4
+	mov outtc1, r0
+	mov r2, zeros
+	dp4 r2.x, tm2[0], r4
+	dp4 r2.y, tm2[1], r4
+	mov outtc2, r2
 
 	; eye normal = q_eye rotating +Z: (2 (xz + wy), 2 (yz - wx), 1 - 2 (x^2 + y^2))
 	mul r8, r3.xyzz, r3.zzzz
@@ -87,8 +92,10 @@
 	add r6, r6, r5
 	mul r5, sel.zzzz, r7
 	add r6, r6, r5
-	dp4 outtc0.x, tm0[0], r6
-	dp4 outtc0.y, tm0[1], r6
-	dp4 outtc0.w, tm0[2], r6
+	mov r0, zeros
+	dp4 r0.x, tm0[0], r6
+	dp4 r0.y, tm0[1], r6
+	dp4 r0.w, tm0[2], r6
+	mov outtc0, r0   ; texcoord0 + texcoord0.w in one write
 	end
 .end

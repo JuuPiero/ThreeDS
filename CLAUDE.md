@@ -176,6 +176,11 @@ third_party/                    stb_image.h, font8x8_basic.h
   ortho camera + 2x2 plane rendered with autoClear off.
 
 ## Gotchas
+- **Real-hardware rule for the picasso shaders** (src/renderers/shaders/*.v.pica; found 2026-12-01 on an
+  Old 3DS, Citra accepts the violation): every output register but o0 is written by ONE instruction with
+  the full xyzw mask (compute texture coordinates in temporaries, then `mov outtcN, rN`) — partial /
+  repeated output writes hang the PICA. lit_inst / lit_tbn do it; keep it in new shaders. More hardware
+  rules (vertex loaders, texcoord0.w, texture units) in Opengl3DS's CLAUDE.md.
 - Example Makefiles must include common.mk by absolute path
   (`include $(abspath $(dir $(firstword $(MAKEFILE_LIST)))/../common.mk)`): the inner make runs in build/.
 - Destruction order: declare the `Renderer` first in main so scene objects / render targets are
