@@ -235,6 +235,10 @@ Chiếu sáng theo từng pixel (fragment lighting của PICA).
 chọn định dạng PICA như RGBA4 / RGB565 tiết kiệm bộ nhớ), `DataTexture`, `CanvasTexture`;
 `TextureLoader` đọc PNG / JPEG / BMP / TGA (stb_image), `.t3x` của tex3ds (dữ liệu gốc PICA, kể cả
 ETC1 + mipmap) và `.pkm` (ETC1). Kích thước không phải lũy thừa 2 được co giãn khi tải lên GPU.
+Bộ nhớ texture (linear heap): `TextureLoader::load` một file `.t3x` chỉ đọc phần đầu, dữ liệu được đọc khi texture được
+vẽ lần đầu. Khi hết chỗ, texture `.t3x` không được vẽ ở frame này bị bỏ bản GPU (cũ nhất trước) rồi tải lại; chúng tự
+đọc lại từ file khi được vẽ. `renderer.evictTextures(frame)` bỏ mọi texture như vậy không vẽ từ frame đó
+(`frameIndex()`, `textureBytes()`); ảnh vẫn không vừa được báo `ThreeDS: out of texture memory: <file> needs N KB ...`.
 
 **Render target**: `RenderTarget` (FBO của Opengl3DS, depth 24 / depth+stencil), `texture` dùng làm
 `map` của bất kỳ vật liệu nào; `renderer.setRenderTarget()`.

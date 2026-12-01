@@ -123,6 +123,12 @@ public:
     void setRenderTarget(const Ptr<RenderTarget>& target) { setRenderTarget(target.get()); }
     RenderTarget* getRenderTarget() const { return renderTarget_; }
 
+    // Texture memory: drops the GPU copy of every reloadable texture (Texture::sourcePath) not drawn since
+    // frame `since` (they reload from their file when drawn again); returns the bytes freed. When an upload runs
+    // out of memory the renderer evicts the least recently drawn ones itself and logs what did not fit.
+    size_t evictTextures(uint32_t since);
+    uint32_t frameIndex() const;  // bumped by swapBuffers: the clock of evictTextures
+    size_t textureBytes() const;  // texture memory of uploaded textures (bytes)
     // Uploads a texture now (otherwise done at first use).
     void initTexture(Texture& texture);
     // Ends the frame: submits the GPU work, shows both screens, waits for VBlank.

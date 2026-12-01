@@ -113,37 +113,79 @@ static TextureInternalFormat fromGpu(GPU_TEXCOLOR f) {
     }
 }
 
-// t3x (tex3ds): imported by citro3d into a temporary texture, then kept as native levels
-// (uploaded as is by the renderer).
-static bool loadT3x(const uint8_t* data, size_t size, Texture& t) {
-    C3D_Tex tex;
-    Tex3DS_Texture t3x = Tex3DS_TextureImport(data, size, &tex, nullptr, false);
-    if (!t3x) return false;
-    TextureInternalFormat fmt = fromGpu(tex.fmt);
-    if (fmt == TextureInternalFormat::Auto) {
-        C3D_TexDelete(&tex);
-        Tex3DS_TextureFree(t3x);
-        return false;
+// t3x (tex3ds), read straight into native levels (libctru's decompress: no linear-heap copy through a C3D_Tex).
+// Header: u16 subtextures, u8 log2 sizes - 3 (w bits 0-2, h bits 3-5, bit 6 = cube map), u8 GPU format,
+// u8 mipmap levels, subtextures (6 x u16), then the compressed data of every level.
+static int gpuBpp(int f) {
+    switch (f) {
+        case GPU_RGBA8: return 32;
+        case GPU_RGB8: return 24;
+        case GPU_L8:
+        case GPU_A8:
+        case GPU_LA4:
+        case GPU_ETC1A4: return 8;
+        case GPU_L4:
+        case GPU_A4:
+        case GPU_ETC1: return 4;
+        default: return 16;
     }
-    int levels = tex.maxLevel + 1;
-    const uint8_t* base = (const uint8_t*)tex.data;
-    size_t offset = 0;
+}
+
+// headerOnly: the description alone (data = the first 5 bytes at least), the levels are read when it is drawn
+static bool loadT3x(const uint8_t* data, size_t size, Texture& t, bool headerOnly = false) {
+    if (size < 5) return false;
+    const unsigned subs = data[0] | (data[1] << 8);
+    const uint8_t sizes = data[2];
+    if (sizes & 0x40) return false;  // cube map
+    const int gpuFmt = data[3];
+    TextureInternalFormat fmt = fromGpu((GPU_TEXCOLOR)gpuFmt);
+    if (fmt == TextureInternalFormat::Auto) return false;
+    const int w = 1 << ((sizes & 7) + 3), h = 1 << (((sizes >> 3) & 7) + 3);
+    const int levels = data[4] + 1;
+    const size_t off = 5 + (size_t)subs * 12;
+    if (off > size) return false;
+    size_t total = 0;
+    for (int l = 0; l < levels; l++) total += (size_t)(w >> l) * (h >> l) * gpuBpp(gpuFmt) / 8;
+    if (headerOnly) {
+        t.nativeFormat = fmt;
+        t.nativeWidth = w;
+        t.nativeHeight = h;
+        t.generateMipmaps = false;
+        if (levels == 1) t.minFilter = LinearFilter;
+        return true;
+    }
+    std::vector<uint8_t> all(total);
+    if (!decompress(all.data(), total, nullptr, (void*)(data + off), size - off)) return false;
     t.nativeLevels.clear();
-    for (int l = 0; l < levels; l++) {
-        size_t sz = C3D_TexCalcLevelSize(tex.size, l);
-        t.nativeLevels.emplace_back(base + offset, base + offset + sz);
-        offset += sz;
+    if (levels == 1) {
+        t.nativeLevels.push_back(std::move(all));
+    } else {
+        size_t o = 0;
+        for (int l = 0; l < levels; l++) {
+            size_t sz = (size_t)(w >> l) * (h >> l) * gpuBpp(gpuFmt) / 8;
+            t.nativeLevels.emplace_back(all.begin() + o, all.begin() + o + sz);
+            o += sz;
+        }
     }
     t.nativeFormat = fmt;
-    t.nativeWidth = tex.width;
-    t.nativeHeight = tex.height;
+    t.nativeWidth = w;
+    t.nativeHeight = h;
     t.generateMipmaps = false;
     if (levels == 1) t.minFilter = LinearFilter;
-    C3D_TexDelete(&tex);
-    Tex3DS_TextureFree(t3x);
     return true;
 }
+
+// Texture::reloader: the native levels of an evicted t3x texture, read again from its file
+static bool reloadT3x(Texture& t) {
+    std::vector<uint8_t> bytes;
+    if (!FileLoader::load(t.sourcePath, bytes)) return false;
+    TextureFilter minF = t.minFilter;
+    bool ok = loadT3x(bytes.data(), bytes.size(), t);
+    t.minFilter = minF;  // the caller's settings stay
+    return ok;
+}
 #endif
+
 
 // .pkm (ETC1 container of etcpack / Mali tools): 16-byte header, big-endian sizes.
 static bool loadPkm(const uint8_t* d, size_t size, Texture& t) {
@@ -185,6 +227,27 @@ Ptr<Texture> TextureLoader::loadFromMemory(const uint8_t* data, size_t size, con
 Ptr<Texture> TextureLoader::load(const std::string& url, std::function<void(Ptr<Texture>)> onLoad,
                                  std::function<void(const std::string&)> onError) {
     std::string full = path + url;
+#ifdef __3DS__
+    // a t3x file: only its header now; the renderer reads the levels when the texture is first drawn (like an
+    // evicted texture), so textures of hidden objects cost no memory
+    if (endsWith(url, ".t3x")) {
+        if (FILE* f = std::fopen(full.c_str(), "rb")) {
+            uint8_t head[17];
+            size_t n = std::fread(head, 1, sizeof head, f);
+            std::fclose(f);
+            auto t = std::make_shared<Texture>();
+            t->name = url;
+            if (loadT3x(head, n, *t, true)) {
+                t->sourcePath = full;
+                t->evicted_ = true;
+                Texture::reloader = reloadT3x;
+                t->needsUpdate = true;
+                if (onLoad) onLoad(t);
+                return t;
+            }
+        }
+    }
+#endif
     std::vector<uint8_t> bytes;
     if (!FileLoader::load(full, bytes)) {
         if (onError) onError("TextureLoader: cannot open " + full);
@@ -193,6 +256,12 @@ Ptr<Texture> TextureLoader::load(const std::string& url, std::function<void(Ptr<
         return t;
     }
     auto t = loadFromMemory(bytes.data(), bytes.size(), url);
+#ifdef __3DS__
+    if (!t->nativeLevels.empty() && endsWith(url, ".t3x")) {
+        t->sourcePath = full;  // reloadable: the renderer may evict it
+        Texture::reloader = reloadT3x;
+    }
+#endif
     if (t->image.empty() && t->nativeLevels.empty()) {
         if (onError) onError("TextureLoader: cannot decode " + full);
     } else if (onLoad) {

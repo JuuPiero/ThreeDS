@@ -13,7 +13,10 @@ namespace three {
 
 namespace detail {
 void (*onTextureDelete)(unsigned glName) = nullptr;
+void (*onTextureForget)(Texture* t) = nullptr;
 }
+
+bool (*Texture::reloader)(Texture& t) = nullptr;
 
 TextureFilter Texture::DEFAULT_MIN_FILTER = LinearMipmapLinearFilter;
 
@@ -29,6 +32,7 @@ Texture::Texture(Image image_) : id(g_textureId++), image(std::move(image_)) {
 Texture::~Texture() { dispose(); }
 
 void Texture::dispose() {
+    if (gpuBytes_ && detail::onTextureForget) detail::onTextureForget(this);
     if (glTexture_ && !renderTarget_ && detail::onTextureDelete) detail::onTextureDelete(glTexture_);
     if (!renderTarget_) glTexture_ = 0;
     glVersion_ = 0xFFFFFFFFu;

@@ -73,6 +73,12 @@ public:
     // Keep `image` in memory after the upload (DataTexture / CanvasTexture default to true).
     // Otherwise the CPU pixels are released once the GPU copy exists.
     bool keepImage = false;
+    // Reloadable textures (t3x files read by TextureLoader::load): the renderer may drop the GPU copy of one not
+    // drawn recently (texture memory full, Renderer::evictTextures) and reloads it from `sourcePath` the next
+    // time it is drawn. Empty = never evicted.
+    std::string sourcePath;
+    // refills nativeLevels of an evicted texture from sourcePath (installed by TextureLoader)
+    static bool (*reloader)(Texture& t);
     Json userData;
     VersionFlag needsUpdate;     // texture.needsUpdate = true re-uploads the image
     uint32_t version() const { return needsUpdate.value; }
@@ -81,14 +87,21 @@ public:
     bool hasTransform() const { return offset.x != 0 || offset.y != 0 || repeat.x != 1 || repeat.y != 1 || rotation != 0; }
     // Releases the GPU copy.
     void dispose();
-    int width() const { return !nativeLevels.empty() ? nativeWidth : image.width; }
-    int height() const { return !nativeLevels.empty() ? nativeHeight : image.height; }
+    // native textures keep their size after the upload / an eviction dropped the levels
+    int width() const { return nativeFormat != TextureInternalFormat::Auto ? nativeWidth : image.width; }
+    int height() const { return nativeFormat != TextureInternalFormat::Auto ? nativeHeight : image.height; }
 
     // GPU state (renderer-managed)
     mutable unsigned glTexture_ = 0;
     mutable uint32_t glVersion_ = 0xFFFFFFFFu;
     mutable uint32_t glParamsKey_ = 0;
     mutable bool glMips_ = false;
+    mutable uint32_t lastUseFrame_ = 0;  // renderer frame of the last bind
+    mutable size_t gpuBytes_ = 0;        // texture memory the renderer counts for it (0 = none)
+    mutable uint32_t oomGen_ = 0;        // renderer "memory freed" counter when its upload last failed (0 = ok)
+    mutable bool evicted_ = false;       // GPU copy dropped: the data reloads at the next bind
+    // something to upload (image, native levels, or an evicted file texture)
+    bool hasData() const { return !image.empty() || !nativeLevels.empty() || evicted_; }
     RenderTarget* renderTarget_ = nullptr;  // set for RenderTarget::texture (GPU-only texture)
     std::shared_ptr<void> renderData_;      // renderer-private (converted cube of an equirect map...)
     bool isRenderTargetTexture() const { return renderTarget_ != nullptr; }
@@ -156,6 +169,8 @@ public:
 
 namespace detail {
 extern void (*onTextureDelete)(unsigned glName);
+// a texture counted by the renderer's texture memory is disposed / destroyed
+extern void (*onTextureForget)(Texture* t);
 }
 
 // Image helpers (pure code).

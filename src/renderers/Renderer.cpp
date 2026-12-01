@@ -4,6 +4,11 @@
 #include "three/renderers/Renderer.h"
 #include <GL/gl.h>
 #include <gl3ds.h>
+#include <3ds/types.h>
+extern "C" {
+#include <3ds/allocator/linear.h>
+#include <3ds/svc.h>
+}
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -660,9 +665,91 @@ struct Renderer::Impl {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, t.magFilter == NearestFilter ? GL_NEAREST : GL_LINEAR);
     }
 
+    // --- texture memory: uploaded textures, eviction of reloadable ones (Texture::sourcePath), out-of-memory recovery
+    std::vector<Texture*> resident;  // textures with gpuBytes_ > 0
+    size_t textureBytes = 0;
+    uint32_t freedGen = 1;  // bumped whenever texture memory is released (failed uploads retry then)
+
+    static bool evictable(const Texture* t) {
+        return !t->sourcePath.empty() && Texture::reloader && !t->isRenderTargetTexture() && !t->keepImage && !t->isCubeTexture();
+    }
+    void forgetResident(Texture* t) {
+        if (!t->gpuBytes_) return;
+        for (size_t i = 0; i < resident.size(); i++)
+            if (resident[i] == t) {
+                resident[i] = resident.back();
+                resident.pop_back();
+                break;
+            }
+        textureBytes -= t->gpuBytes_;
+        t->gpuBytes_ = 0;
+        freedGen++;
+    }
+    void evict(Texture* t) {
+        forgetResident(t);
+        if (t->glTexture_) {
+            for (GLuint& b : boundTex)
+                if (b == t->glTexture_) b = NONE;
+            glDeleteTextures(1, &t->glTexture_);
+            t->glTexture_ = 0;
+            r->info.memory.textures--;
+        }
+        std::vector<std::vector<uint8_t>>().swap(t->nativeLevels);
+        t->glVersion_ = 0xFFFFFFFFu;
+        t->evicted_ = true;
+    }
+    size_t evictUnusedSince(uint32_t since) {
+        size_t freed = 0;
+        for (size_t i = 0; i < resident.size();) {
+            Texture* t = resident[i];
+            if (t->lastUseFrame_ < since && evictable(t)) {
+                freed += t->gpuBytes_;
+                evict(t);  // swap-removes resident[i]
+            } else {
+                i++;
+            }
+        }
+        return freed;
+    }
+    // out of texture memory while uploading `self`: evicts reloadable textures not drawn in this frame, least
+    // recently drawn first, until `need` bytes are freed; returns the bytes freed
+    size_t evictForUpload(Texture* self, size_t need) {
+        size_t freed = 0;
+        while (freed < need) {
+            Texture* oldest = nullptr;
+            for (Texture* t : resident)
+                if (t != self && t->lastUseFrame_ < frameId && evictable(t) && (!oldest || t->lastUseFrame_ < oldest->lastUseFrame_))
+                    oldest = t;
+            if (!oldest) break;
+            freed += oldest->gpuBytes_;
+            evict(oldest);
+        }
+        return freed;
+    }
+    void outOfMemory(Texture& t, size_t need) {
+        t.oomGen_ = freedGen;
+        char line[256];
+        std::snprintf(line, sizeof line, "ThreeDS: out of texture memory: %s needs %u KB (linear heap free %u KB, textures %u KB in %u)",
+                      t.sourcePath.empty() ? (t.name.empty() ? "(texture)" : t.name.c_str()) : t.sourcePath.c_str(), (unsigned)(need >> 10),
+                      (unsigned)(linearSpaceFree() >> 10), (unsigned)(textureBytes >> 10), (unsigned)resident.size());
+        std::printf("%s\n", line);
+        svcOutputDebugString(line, (int)std::strlen(line));
+    }
+    static void drainErrors() {
+        for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; i++) {
+        }
+    }
     void uploadTexture(Texture& t) {
+        // an evicted file texture (or one whose upload failed): its data comes back from its file
+        if (t.nativeLevels.empty() && t.image.empty() && evictable(&t) && (t.evicted_ || t.oomGen_)) {
+            if (!Texture::reloader(t)) std::printf("ThreeDS: cannot reload %s\n", t.sourcePath.c_str());
+        }
+        t.evicted_ = false;
         bool native = !t.nativeLevels.empty();
         if (!native && t.image.empty()) return;  // nothing to upload (yet)
+        forgetResident(&t);  // storage is (re)allocated below
+        size_t bytes = 0;
+        bool failed = false;
         if (!t.glTexture_) {
             glGenTextures(1, &t.glTexture_);
             r->info.memory.textures++;
@@ -675,13 +762,22 @@ struct Renderer::Impl {
             // native levels define the chain themselves; set the filter first so the storage
             // gets the mip levels
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, t.nativeLevels.size() > 1 ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
-            for (size_t l = 0; l < t.nativeLevels.size(); l++) {
-                int w = t.nativeWidth >> l, h = t.nativeHeight >> l;
-                if (w < 8 || h < 8) break;
-                glCompressedTexImage2D(GL_TEXTURE_2D, (GLint)l, fmt, w, h, 0, (GLsizei)t.nativeLevels[l].size(), t.nativeLevels[l].data());
+            for (int attempt = 0; attempt < 2; attempt++) {
+                drainErrors();
+                failed = false;
+                bytes = 0;
+                for (size_t l = 0; l < t.nativeLevels.size(); l++) {
+                    int w = t.nativeWidth >> l, h = t.nativeHeight >> l;
+                    if (w < 8 || h < 8) break;
+                    glCompressedTexImage2D(GL_TEXTURE_2D, (GLint)l, fmt, w, h, 0, (GLsizei)t.nativeLevels[l].size(), t.nativeLevels[l].data());
+                    bytes += t.nativeLevels[l].size();
+                    if (glGetError() == GL_OUT_OF_MEMORY) failed = true;
+                }
+                if (!failed || attempt == 1 || !evictForUpload(&t, bytes)) break;
             }
             mips = t.nativeLevels.size() > 1;
-            if (!t.keepImage) std::vector<std::vector<uint8_t>>().swap(t.nativeLevels);
+            // reloadable data is dropped either way (a failed upload reloads when memory is freed)
+            if (!t.keepImage && (!failed || evictable(&t))) std::vector<std::vector<uint8_t>>().swap(t.nativeLevels);
         } else {
             Image* img = &t.image;
             Image work;
@@ -719,14 +815,32 @@ struct Renderer::Impl {
             glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, mips ? GL_TRUE : GL_FALSE);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mips ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
             glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-            glTexImage2D(GL_TEXTURE_2D, 0, (GLint)mapInternal(t.internalFormat, base), img->width, img->height, 0, base,
-                         GL_UNSIGNED_BYTE, img->data.data());
-            if (!t.keepImage) {
+            GLenum internal = mapInternal(t.internalFormat, base);
+            bytes = (size_t)img->width * img->height * (internal == GL_RGBA || internal == GL_RGBA8 ? 4 : internal == GL_RGB || internal == GL_RGB8 ? 3 : 2);
+            if (mips) bytes += bytes / 3;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                drainErrors();
+                glTexImage2D(GL_TEXTURE_2D, 0, (GLint)internal, img->width, img->height, 0, base, GL_UNSIGNED_BYTE, img->data.data());
+                failed = glGetError() == GL_OUT_OF_MEMORY;
+                if (!failed || attempt == 1 || !evictForUpload(&t, bytes)) break;
+            }
+            if (failed) {
+                if (img == &t.image && t.flipY) ImageUtils::flipRows(t.image);  // kept (unflipped) for the retry
+            } else if (!t.keepImage) {
                 // the GPU copy is the only one now (flipY was applied in place)
                 std::vector<uint8_t>().swap(t.image.data);
             } else if (img == &t.image && t.flipY) {
                 ImageUtils::flipRows(t.image);  // restore the caller's orientation
             }
+        }
+        if (failed) {
+            if (evictable(&t) && t.nativeLevels.empty()) t.evicted_ = true;  // reloads from its file at the retry
+            outOfMemory(t, bytes);  // drawn without storage until texture memory is freed (bindTexture retries)
+        } else {
+            t.oomGen_ = 0;
+            t.gpuBytes_ = bytes;
+            textureBytes += bytes;
+            resident.push_back(&t);
         }
         t.glMips_ = mips;
         applyTextureParams(t, mips);
@@ -737,9 +851,10 @@ struct Renderer::Impl {
     bool bindTexture(int u, Texture* t) {
         GLuint name = 0;
         if (t) {
+            t->lastUseFrame_ = frameId;
             if (t->isRenderTargetTexture()) {
                 name = t->glTexture_;
-            } else if (t->glVersion_ != t->version() && (!t->image.empty() || !t->nativeLevels.empty())) {
+            } else if ((t->glVersion_ != t->version() || (t->oomGen_ && t->oomGen_ != freedGen)) && t->hasData()) {
                 setActiveUnit(u);
                 uploadTexture(*t);
                 boundTex[u] = t->glTexture_;
@@ -1317,7 +1432,7 @@ struct Renderer::Impl {
         if (env || shl) unit = 1;
         auto useUnit = [&](Texture* t) -> int {
             if (!t || unit >= 3) return -1;
-            if (!t->isRenderTargetTexture() && t->image.empty() && t->nativeLevels.empty() && !t->glTexture_) return -1;
+            if (!t->isRenderTargetTexture() && !t->hasData() && !t->glTexture_ && !t->oomGen_) return -1;
             units[unit] = t;
             return unit++;
         };
@@ -3962,6 +4077,9 @@ struct Renderer::Impl {
 
 // ============================================================================= Renderer
 
+static Renderer::Impl* g_textureImpl = nullptr;  // the renderer counting texture memory
+static void forgetTextureHook(Texture* t);
+
 Renderer::Renderer(const RendererParameters& p) : impl_(new Impl(this)) {
     gl3dsConfig cfg = {0, p.commandBufferSize, p.vertexRingSize};
     if (p.stereo) cfg.flags |= GL3DS_INIT_STEREO;
@@ -3972,6 +4090,8 @@ Renderer::Renderer(const RendererParameters& p) : impl_(new Impl(this)) {
     gl3dsInitEx(&cfg);
     detail::onBufferDelete = deleteBufferHook;
     detail::onTextureDelete = deleteTextureHook;
+    detail::onTextureForget = forgetTextureHook;
+    g_textureImpl = impl_.get();
     glEnable(GL_TEXTURE_COMBINERS_3DS);
     glEnable(GL_NORMALIZE);
     glMatrixMode(GL_MODELVIEW);
@@ -3981,6 +4101,8 @@ Renderer::Renderer(const RendererParameters& p) : impl_(new Impl(this)) {
 Renderer::~Renderer() {
     detail::onBufferDelete = nullptr;
     detail::onTextureDelete = nullptr;
+    detail::onTextureForget = nullptr;
+    g_textureImpl = nullptr;
     impl_.reset();
     gl3dsExit();
 }
@@ -4175,6 +4297,15 @@ void Renderer::renderStereo(Scene& scene, PerspectiveCamera& camera, StereoCamer
     render(scene, stereo.cameraR);
     setEye(Eye::Left);
 }
+
+static void forgetTextureHook(Texture* t) {
+    if (g_textureImpl) g_textureImpl->forgetResident(t);
+    else t->gpuBytes_ = 0;
+}
+
+size_t Renderer::evictTextures(uint32_t since) { return impl_->evictUnusedSince(since); }
+uint32_t Renderer::frameIndex() const { return impl_->frameId; }
+size_t Renderer::textureBytes() const { return impl_->textureBytes; }
 
 void Renderer::swapBuffers() {
     gl3dsSwapBuffers();
