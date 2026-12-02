@@ -244,3 +244,53 @@ TEST(skinned_mesh_reuses_only_current_vertices) {
     CHECK(render());
     CHECK_NEAR(mesh->skinnedPositions[0], 7, 1e-5);
 }
+
+TEST(skinned_mesh_groups_and_pose_tick) {
+    auto geometry = BufferGeometry::create();
+    std::vector<float> vertices, normals, weights;
+    std::vector<uint16_t> joints;
+    for (int i = 0; i < 260; i++) {
+        vertices.insert(vertices.end(), {float(i), 1, 0});
+        normals.insert(normals.end(), {0, 1, 0});
+        weights.insert(weights.end(), {0.75f, 0.25f, 0, 0});
+        joints.insert(joints.end(), {0, uint16_t(i % 2), 0, 0});
+    }
+    auto attr = std::make_shared<Float32BufferAttribute>(weights, 4);
+    geometry->setAttribute("position", std::make_shared<Float32BufferAttribute>(vertices, 3));
+    geometry->setAttribute("normal", std::make_shared<Float32BufferAttribute>(normals, 3));
+    geometry->setAttribute("skinIndex", std::make_shared<Uint16BufferAttribute>(joints, 4));
+    geometry->setAttribute("skinWeight", attr);
+
+    auto mesh = SkinnedMesh::create(geometry, MeshBasicMaterial::create());
+    auto reference = SkinnedMesh::create(geometry, MeshBasicMaterial::create());
+    auto a = Bone::create(), b = Bone::create();
+    auto skeleton = Skeleton::create({a, b});
+    Matrix4 bind;
+    mesh->bind(skeleton, &bind);
+    reference->bind(skeleton, &bind);
+    mesh->cacheSkinning = true;
+    auto pose = [&](float x) {
+        a->position.x = x;
+        b->position.y = x;
+        b->quaternion.setFromAxisAngle(Vector3(0, 0, 1), x);
+        a->updateMatrixWorld();
+        b->updateMatrixWorld();
+        skeleton->update();
+        reference->updateSkinning();
+    };
+    pose(1);
+    CHECK(mesh->updateSkinningForRender(0));
+    CHECK(mesh->skinnedPositions == reference->skinnedPositions);
+    CHECK(mesh->skinnedNormals == reference->skinnedNormals);
+    pose(2);
+    CHECK(!mesh->updateSkinningForRender(0));
+    CHECK(mesh->skinnedPositions != reference->skinnedPositions);
+    CHECK(mesh->updateSkinningForRender(1));
+    CHECK(mesh->skinnedPositions == reference->skinnedPositions);
+    CHECK(mesh->skinnedNormals == reference->skinnedNormals);
+    attr->setX(0, 0.5f);
+    attr->needsUpdate = true;
+    reference->updateSkinning();
+    CHECK(mesh->updateSkinningForRender(1));
+    CHECK(mesh->skinnedPositions == reference->skinnedPositions);
+}

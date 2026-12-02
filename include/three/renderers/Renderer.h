@@ -127,6 +127,10 @@ public:
     // frame `since` (they reload from their file when drawn again); returns the bytes freed. When an upload runs
     // out of memory the renderer evicts the least recently drawn ones itself and logs what did not fit.
     size_t evictTextures(uint32_t since);
+    // Optional skinning LOD for meshes that opt into caching. Set the clock once per game frame.
+    int skinUpdateRate = 0;
+    float skinUpdateDistance = 0;
+    double skinUpdateTime = 0;
     uint32_t frameIndex() const;  // bumped by swapBuffers: the clock of evictTextures
     size_t textureBytes() const;  // texture memory of uploaded textures (bytes)
     // Uploads a texture now (otherwise done at first use).

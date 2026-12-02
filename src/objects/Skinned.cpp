@@ -2,6 +2,8 @@
 // SkinnedMesh.js, Bone.js), Copyright 2010-2026 three.js authors, MIT License.
 #include <cmath>
 #include <cstring>
+#include <string>
+#include <unordered_map>
 #include "three/core/Raycaster.h"
 #include "three/objects/Mesh.h"
 
@@ -75,6 +77,57 @@ Bone* Skeleton::getBoneByName(const std::string& name) const {
 Ptr<Skeleton> Skeleton::clone() const { return std::make_shared<Skeleton>(bones, boneInverses); }
 
 // ------------------------------------------------------------------------------- SkinnedMesh
+
+// An influence tuple can be shared even when UVs, normals or positions are different.
+struct SkinningGroups {
+    struct Blend {
+        float matrix[12];
+        bool ready, weighted;
+    };
+    unsigned geometryId = 0;
+    uint32_t geometryVersion = 0, jointsVersion = 0, weightsVersion = 0;
+    std::vector<int> groupOfVertex;
+    std::vector<Blend> blends;
+
+    void build(unsigned id, uint32_t version, int count, const BufferAttribute& joints, const BufferAttribute& weights) {
+        geometryId = id;
+        geometryVersion = version;
+        jointsVersion = joints.version();
+        weightsVersion = weights.version();
+        groupOfVertex.clear();
+        blends.clear();
+        const size_t jointBytes = joints.elementSize() * 4;
+        const auto* jointData = joints.data();
+        const auto* weightData = weights.data();
+        // Keep entries for repeated tuples only; unique vertices use the ordinary stack matrix.
+        struct Entry { int first, group; };
+        std::unordered_map<std::string, Entry> firstByTuple;
+        firstByTuple.reserve(count);
+        groupOfVertex.assign(count, -1);
+        std::string key(jointBytes + 16, '\0');
+        for (int v = 0; v < count; v++) {
+            std::memcpy(key.data(), jointData + v * jointBytes, jointBytes);
+            std::memcpy(key.data() + jointBytes, weightData + v * 16, 16);
+            auto result = firstByTuple.try_emplace(key, Entry{v, -1});
+            if (result.second) continue;
+            auto& entry = result.first->second;
+            if (entry.group < 0) {
+                entry.group = static_cast<int>(blends.size());
+                groupOfVertex[entry.first] = entry.group;
+                blends.emplace_back();
+            }
+            groupOfVertex[v] = entry.group;
+        }
+        // On ARM11, random palette access is only worthwhile when most blends can be reused.
+        // Keep the simple arithmetic path for sparse repetition (e.g. detailed skinned meshes).
+        if (firstByTuple.size() > static_cast<size_t>(count) / 4) {
+            std::vector<int>().swap(groupOfVertex);
+            std::vector<Blend>().swap(blends);
+        }
+    }
+};
+
+SkinnedMesh::~SkinnedMesh() = default;
 
 SkinnedMesh::SkinnedMesh(const Ptr<BufferGeometry>& g, const Ptr<Material>& m) : Mesh(g, m) { type = ObjectType::SkinnedMesh; }
 SkinnedMesh::SkinnedMesh(const Ptr<BufferGeometry>& g, const std::vector<Ptr<Material>>& ms) : Mesh(g, ms) {
@@ -234,6 +287,85 @@ static void skinLoop(int n, const float* pos, const float* nrm, const IndexT* id
     bounds.max.set(maxx, maxy, maxz);
 }
 
+template <class IndexT>
+static void skinGroupedLoop(int n, const float* pos, const float* nrm, const IndexT* idx, int idxStride, const float* wgt, int wStride,
+                     const float* bones, int boneCount, float* outPos, float* outNrm, Box3& bounds, SkinningGroups* groups) {
+    float minx = 1e30f, miny = 1e30f, minz = 1e30f, maxx = -1e30f, maxy = -1e30f, maxz = -1e30f;
+    for (auto& blend : groups->blends) blend.ready = false;
+    for (int v = 0; v < n; v++) {
+        const IndexT* ji = idx + v * idxStride;
+        const float* wi = wgt + v * wStride;
+        const int group = groups->groupOfVertex[v];
+        auto* blend = group >= 0 ? &groups->blends[group] : nullptr;
+        float m[12];
+        bool weighted;
+        if (blend && blend->ready) {
+            std::memcpy(m, blend->matrix, sizeof(m));
+            weighted = blend->weighted;
+        } else {
+            std::fill_n(m, 12, 0.0f);
+            float total = 0;
+            for (int k = 0; k < 4; k++) {
+                float w = wi[k];
+                if (w == 0.0f) continue;
+                int b = (int)ji[k];
+                if (b >= boneCount) continue;
+                const float* bm = bones + b * 12;
+                m[0] += bm[0] * w; m[1] += bm[1] * w; m[2] += bm[2] * w; m[3] += bm[3] * w;
+                m[4] += bm[4] * w; m[5] += bm[5] * w; m[6] += bm[6] * w; m[7] += bm[7] * w;
+                m[8] += bm[8] * w; m[9] += bm[9] * w; m[10] += bm[10] * w; m[11] += bm[11] * w;
+                total += w;
+            }
+            weighted = total != 0.0f;
+            if (blend) {
+                std::memcpy(blend->matrix, m, sizeof(m));
+                blend->weighted = weighted;
+                blend->ready = true;
+            }
+        }
+        const float* p = pos + v * 3;
+        float* o = outPos + v * 3;
+        if (!weighted) {
+            o[0] = p[0]; o[1] = p[1]; o[2] = p[2];
+            if (nrm) { outNrm[v * 3] = nrm[v * 3]; outNrm[v * 3 + 1] = nrm[v * 3 + 1]; outNrm[v * 3 + 2] = nrm[v * 3 + 2]; }
+        } else {
+            float x = p[0], y = p[1], z = p[2];
+            o[0] = m[0] * x + m[1] * y + m[2] * z + m[3];
+            o[1] = m[4] * x + m[5] * y + m[6] * z + m[7];
+            o[2] = m[8] * x + m[9] * y + m[10] * z + m[11];
+            if (nrm) {
+                const float* q = nrm + v * 3;
+                float nx = m[0] * q[0] + m[1] * q[1] + m[2] * q[2];
+                float ny = m[4] * q[0] + m[5] * q[1] + m[6] * q[2];
+                float nz = m[8] * q[0] + m[9] * q[1] + m[10] * q[2];
+                float l2 = nx * nx + ny * ny + nz * nz;
+                float s = l2 > 0.0f ? 1.0f / std::sqrt(l2) : 0.0f;
+                float* on = outNrm + v * 3;
+                on[0] = nx * s; on[1] = ny * s; on[2] = nz * s;
+            }
+        }
+        if (o[0] < minx) minx = o[0];
+        if (o[0] > maxx) maxx = o[0];
+        if (o[1] < miny) miny = o[1];
+        if (o[1] > maxy) maxy = o[1];
+        if (o[2] < minz) minz = o[2];
+        if (o[2] > maxz) maxz = o[2];
+    }
+    bounds.min.set(minx, miny, minz);
+    bounds.max.set(maxx, maxy, maxz);
+}
+
+template <class IndexT>
+static void skinVertices(int n, const float* pos, const float* nrm, const IndexT* idx, int idxStride,
+                         const float* wgt, int wStride, const float* bones, int boneCount,
+                         float* outPos, float* outNrm, Box3& bounds, SkinningGroups* groups) {
+    if (groups && !groups->groupOfVertex.empty()) {
+        skinGroupedLoop(n, pos, nrm, idx, idxStride, wgt, wStride, bones, boneCount, outPos, outNrm, bounds, groups);
+    } else {
+        skinLoop(n, pos, nrm, idx, idxStride, wgt, wStride, bones, boneCount, outPos, outNrm, bounds);
+    }
+}
+
 void SkinnedMesh::updateSkinning() {
     if (skinningCache_) skinningCache_->valid = false;
     if (!skeleton || !geometry || !geometry->position || !geometry->skinIndex || !geometry->skinWeight) return;
@@ -273,30 +405,39 @@ void SkinnedMesh::updateSkinning() {
     if (!morphedPositions.empty() && morphedPositions.size() >= (size_t)n * 3) pp = morphedPositions.data();
     if (np && !morphedNormals.empty() && morphedNormals.size() >= (size_t)n * 3) np = morphedNormals.data();
     float* onrm = np ? skinnedNormals.data() : nullptr;
+    SkinningGroups* groups = nullptr;
+    if (cacheSkinning && n >= 256 && si->itemSize == 4 && sw->itemSize == 4 && si->count == n && sw->count == n &&
+        (si->type == AttributeType::Uint8 || si->type == AttributeType::Uint16 || si->type == AttributeType::Float32)) {
+        if (!skinningGroups_) skinningGroups_ = std::make_unique<SkinningGroups>();
+        groups = skinningGroups_.get();
+        if (groups->geometryId != geometry->id || groups->geometryVersion != geometry->version ||
+            groups->jointsVersion != si->version() || groups->weightsVersion != sw->version())
+            groups->build(geometry->id, geometry->version, n, *si, *sw);
+    }
     switch (si->type) {
         case AttributeType::Uint8:
-            skinLoop(n, pp, np, si->array<uint8_t>(), si->itemSize, sw->floats(), sw->itemSize, boneScratch_.data(), nb,
-                     skinnedPositions.data(), onrm, skinnedBounds);
+            skinVertices(n, pp, np, si->array<uint8_t>(), si->itemSize, sw->floats(), sw->itemSize, boneScratch_.data(), nb,
+                     skinnedPositions.data(), onrm, skinnedBounds, groups);
             break;
         case AttributeType::Uint16:
-            skinLoop(n, pp, np, si->array<uint16_t>(), si->itemSize, sw->floats(), sw->itemSize, boneScratch_.data(), nb,
-                     skinnedPositions.data(), onrm, skinnedBounds);
+            skinVertices(n, pp, np, si->array<uint16_t>(), si->itemSize, sw->floats(), sw->itemSize, boneScratch_.data(), nb,
+                     skinnedPositions.data(), onrm, skinnedBounds, groups);
             break;
         case AttributeType::Float32:
-            skinLoop(n, pp, np, si->array<float>(), si->itemSize, sw->floats(), sw->itemSize, boneScratch_.data(), nb,
-                     skinnedPositions.data(), onrm, skinnedBounds);
+            skinVertices(n, pp, np, si->array<float>(), si->itemSize, sw->floats(), sw->itemSize, boneScratch_.data(), nb,
+                     skinnedPositions.data(), onrm, skinnedBounds, groups);
             break;
         default:
             si->convertToFloat32();
-            skinLoop(n, pp, np, si->array<float>(), si->itemSize, sw->floats(), sw->itemSize, boneScratch_.data(), nb,
-                     skinnedPositions.data(), onrm, skinnedBounds);
+            skinVertices(n, pp, np, si->array<float>(), si->itemSize, sw->floats(), sw->itemSize, boneScratch_.data(), nb,
+                     skinnedPositions.data(), onrm, skinnedBounds, groups);
             break;
     }
     if (!np) skinnedNormals.clear();
     skinnedFrame = skeleton->frame;
 }
 
-bool SkinnedMesh::updateSkinningForRender() {
+bool SkinnedMesh::updateSkinningForRender(int64_t poseTick) {
     if (!skeleton || !geometry || !geometry->position || !geometry->skinIndex || !geometry->skinWeight) {
         if (skinningCache_) skinningCache_->valid = false;
         return false;
@@ -313,12 +454,16 @@ bool SkinnedMesh::updateSkinningForRender() {
         return {geometry->position->version(), geometry->normal ? geometry->normal->version() : 0,
                 geometry->skinIndex->version(), geometry->skinWeight->version()};
     };
-    if (cache.valid && cache.geometryId == geometry->id && cache.geometryVersion == geometry->version &&
+    const bool sameInput = cache.valid && cache.skeleton == skeleton.get() &&
+        cache.geometryId == geometry->id && cache.geometryVersion == geometry->version &&
         cache.morphVersion == morphVersion_ && cache.attributes == attributeVersions() &&
         std::memcmp(cache.bind.elements, bindMatrix.elements, sizeof(bindMatrix.elements)) == 0 &&
         std::memcmp(cache.inverseBind.elements, bindMatrixInverse.elements, sizeof(bindMatrixInverse.elements)) == 0 &&
-        cache.boneMatrices.size() == bones.size() &&
-        (bones.empty() || std::memcmp(cache.boneMatrices.data(), bones.data(), bones.size() * sizeof(float)) == 0)) {
+        cache.boneMatrices.size() == bones.size();
+    if (sameInput && poseTick >= 0 && cache.poseTick == poseTick)
+        return false;  // A closer camera can still request the current pose in this frame.
+    if (sameInput && (bones.empty() || std::memcmp(cache.boneMatrices.data(), bones.data(), bones.size() * sizeof(float)) == 0)) {
+        cache.poseTick = poseTick;
         skinnedFrame = skeleton->frame;
         return false;
     }
@@ -331,6 +476,8 @@ bool SkinnedMesh::updateSkinningForRender() {
     cache.bind = bindMatrix;
     cache.inverseBind = bindMatrixInverse;
     cache.boneMatrices = bones;
+    cache.skeleton = skeleton.get();
+    cache.poseTick = poseTick;
     cache.valid = true;
     return true;
 }

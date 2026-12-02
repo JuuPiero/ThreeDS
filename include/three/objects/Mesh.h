@@ -183,6 +183,8 @@ public:
 
 // Skinned mesh with CPU skinning (4 influences per vertex, matrix blending, normals skinned
 // too): updateSkinning() writes skinnedPositions / skinnedNormals in object space.
+struct SkinningGroups;
+
 class SkinnedMesh : public Mesh {
 public:
     SkinnedMesh(const Ptr<BufferGeometry>& g, const Ptr<Material>& m);
@@ -215,7 +217,8 @@ public:
     // Skins every vertex from skeleton->boneMatrices (call skeleton->update() first).
     void updateSkinning();
     // Renderer path after updating the skeleton and morphs. Returns true if skinning ran.
-    bool updateSkinningForRender();
+    bool updateSkinningForRender(int64_t poseTick = -1);
+    ~SkinnedMesh() override;
     void raycast(const Raycaster& raycaster, std::vector<Intersection>& intersects) override;
     // Copy sharing the skeleton (three.js SkinnedMesh.clone); SkeletonUtils::clone rebinds a
     // cloned hierarchy to its own bones.
@@ -229,8 +232,11 @@ private:
         std::array<uint32_t, 4> attributes{};
         Matrix4 bind, inverseBind;
         std::vector<float> boneMatrices;
+        const Skeleton* skeleton = nullptr;
+        int64_t poseTick = -1;
     };
     std::unique_ptr<SkinningCache> skinningCache_;
+    std::unique_ptr<SkinningGroups> skinningGroups_;
     std::vector<float> boneScratch_;     // 12 floats per bone (3x4 matrices)
 };
 

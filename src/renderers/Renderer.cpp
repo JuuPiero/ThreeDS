@@ -1917,7 +1917,18 @@ struct Renderer::Impl {
             sk.renderFrame_ = frameId;
         }
         bool morphed = sm.applyMorphTargets();  // morph first, then skin
-        if (sm.skinnedFrame != sk.frame || morphed) sm.updateSkinningForRender();
+        if (sm.skinnedFrame != sk.frame || morphed) {
+            int64_t poseTick = -1;
+            if (sm.cacheSkinning && r->skinUpdateRate > 0 && camera) {
+                const auto* eye = camera->matrixWorld.elements;
+                const auto* mesh = sm.matrixWorld.elements;
+                const float dx = eye[12] - mesh[12], dy = eye[13] - mesh[13], dz = eye[14] - mesh[14];
+                const float distance = r->skinUpdateDistance;
+                if (dx * dx + dy * dy + dz * dz >= distance * distance)
+                    poseTick = static_cast<int64_t>(r->skinUpdateTime * r->skinUpdateRate);
+            }
+            sm.updateSkinningForRender(poseTick);
+        }
     }
 
     // ---------------------------------------------------------------- drawing
