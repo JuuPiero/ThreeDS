@@ -165,6 +165,7 @@ public:
     AnimationAction(const AnimationAction&) = delete;
 
     LoopMode loop = LoopRepeat;
+    AnimationBlendMode blendMode;  // (next to loop: no padding)
     int repetitions = 0x7FFFFFFF;  // Infinity
     bool paused = false;
     bool enabled = true;
@@ -173,7 +174,6 @@ public:
     float time = 0;
     float timeScale = 1;
     float weight = 1;
-    AnimationBlendMode blendMode;
 
     AnimationAction& play();
     AnimationAction& stop();
@@ -225,12 +225,12 @@ private:
     InterpolationEndingMode endingStart_ = ZeroCurvatureEnding, endingEnd_ = ZeroCurvatureEnding;
     float startTime_ = 0;
     bool hasStartTime_ = false;
+    bool hasRestoreTimeScale_ = false;
+    bool active_ = false;
     int loopCount_ = -1;
     float effectiveTimeScale_ = 1, effectiveWeight_ = 1;
-    bool hasRestoreTimeScale_ = false;
     float restoreTimeScale_ = 1;
     Fade weightFade_, timeScaleFade_;
-    bool active_ = false;
 };
 
 class AnimationMixer {

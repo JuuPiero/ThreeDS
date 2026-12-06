@@ -44,38 +44,39 @@ public:
 
     unsigned id;
     std::string name;
-    MaterialType type;
 
-    Side side = FrontSide;
-    bool transparent = false;
     float opacity = 1;
     float alphaTest = 0;
+    Color blendColor{0, 0, 0};
+    float blendAlpha = 0;
+    int stencilRef = 0;
+    float polygonOffsetFactor = 0, polygonOffsetUnits = 0;
+    float wireframeLinewidth = 1;
+    // (the 1-byte fields together: no padding)
+    MaterialType type;
+    Side side = FrontSide;
+    bool transparent = false;
     Blending blending = NormalBlending;
     BlendingFactor blendSrc = SrcAlphaFactor;
     BlendingFactor blendDst = OneMinusSrcAlphaFactor;
     BlendingEquation blendEquation = AddEquation;
     // 0 = same as the color factors / equation
     uint8_t blendSrcAlpha = 0, blendDstAlpha = 0, blendEquationAlpha = 0;
-    Color blendColor{0, 0, 0};
-    float blendAlpha = 0;
     DepthModes depthFunc = LessEqualDepth;
     bool depthTest = true;
     bool depthWrite = true;
     bool colorWrite = true;
     bool stencilWrite = false;
     StencilFunc stencilFunc = AlwaysStencilFunc;
-    int stencilRef = 0;
     uint8_t stencilFuncMask = 0xFF, stencilWriteMask = 0xFF;
     StencilOp stencilFail = KeepStencilOp, stencilZFail = KeepStencilOp, stencilZPass = KeepStencilOp;
     bool polygonOffset = false;
-    float polygonOffsetFactor = 0, polygonOffsetUnits = 0;
     bool premultipliedAlpha = false;
     bool vertexColors = false;
     bool fog = true;
     bool visible = true;
     bool toneMapped = true;      // ignored (no tone mapping)
     bool wireframe = false;      // edges drawn as screen-space lines (CPU expanded)
-    float wireframeLinewidth = 1;
     bool flatShading = false;    // ignored: the PICA interpolates normals
     Json userData;
     VersionFlag needsUpdate;

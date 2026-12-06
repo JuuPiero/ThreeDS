@@ -44,8 +44,9 @@ public:
     // Pre-encoded GPU data (t3x / ETC1): mip levels of `nativeFormat`, PICA tiled layout,
     // uploaded as is (no flipY / resize). Empty for ordinary images.
     std::vector<std::vector<uint8_t>> nativeLevels;
-    TextureInternalFormat nativeFormat = TextureInternalFormat::Auto;
     int nativeWidth = 0, nativeHeight = 0;
+    // (the 1- and 2-byte fields below are grouped: no padding)
+    TextureInternalFormat nativeFormat = TextureInternalFormat::Auto;
     bool nativeIsStandardETC1 = false;  // .pkm data (standard ETC1 block order)
 
     // UVMapping for ordinary textures; CubeReflectionMapping (CubeTexture default) / Equirectangular*:
@@ -56,6 +57,9 @@ public:
     // PICA storage format; Auto = RGBA8 / RGB8 / LA8 / L8 / A8 from the image channels. RGBA4,
     // RGB565, RGBA5551 halve the memory and bandwidth.
     TextureInternalFormat internalFormat = TextureInternalFormat::Auto;
+    // Keep `image` in memory after the upload (DataTexture / CanvasTexture default to true).
+    // Otherwise the CPU pixels are released once the GPU copy exists.
+    bool keepImage = false;
     Wrapping wrapS = ClampToEdgeWrapping;
     Wrapping wrapT = ClampToEdgeWrapping;
     TextureFilter magFilter = LinearFilter;
@@ -64,15 +68,12 @@ public:
     bool generateMipmaps = true;
     bool flipY = true;
     bool premultiplyAlpha = false;
+    bool matrixAutoUpdate = true;
     Vector2 offset{0, 0};
     Vector2 repeat{1, 1};
     Vector2 center{0, 0};
     float rotation = 0;
-    bool matrixAutoUpdate = true;
     Matrix3 matrix;
-    // Keep `image` in memory after the upload (DataTexture / CanvasTexture default to true).
-    // Otherwise the CPU pixels are released once the GPU copy exists.
-    bool keepImage = false;
     // Reloadable textures (t3x files read by TextureLoader::load): the renderer may drop the GPU copy of one not
     // drawn recently (texture memory full, Renderer::evictTextures) and reloads it from `sourcePath` the next
     // time it is drawn. Empty = never evicted.
@@ -96,10 +97,10 @@ public:
     mutable uint32_t glVersion_ = 0xFFFFFFFFu;
     mutable uint32_t glParamsKey_ = 0;
     mutable bool glMips_ = false;
+    mutable bool evicted_ = false;       // GPU copy dropped: the data reloads at the next bind
     mutable uint32_t lastUseFrame_ = 0;  // renderer frame of the last bind
     mutable size_t gpuBytes_ = 0;        // texture memory the renderer counts for it (0 = none)
     mutable uint32_t oomGen_ = 0;        // renderer "memory freed" counter when its upload last failed (0 = ok)
-    mutable bool evicted_ = false;       // GPU copy dropped: the data reloads at the next bind
     // something to upload (image, native levels, or an evicted file texture)
     bool hasData() const { return !image.empty() || !nativeLevels.empty() || evicted_; }
     RenderTarget* renderTarget_ = nullptr;  // set for RenderTarget::texture (GPU-only texture)

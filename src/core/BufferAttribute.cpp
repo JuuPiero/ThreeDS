@@ -22,7 +22,7 @@ int BufferAttribute::typeSize(AttributeType t) {
 }
 
 BufferAttribute::BufferAttribute(AttributeType t, int itemSize_, int count_, bool normalized_)
-    : type(t), itemSize(itemSize_), count(count_), normalized(normalized_) {
+    : type(t), normalized(normalized_), itemSize(itemSize_), count(count_) {
     bytes_.assign((size_t)count_ * (size_t)itemSize_ * (size_t)typeSize(t), 0);
 }
 

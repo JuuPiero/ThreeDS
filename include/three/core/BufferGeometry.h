@@ -38,8 +38,8 @@ public:
     std::optional<Box3> boundingBox;
     std::optional<Sphere> boundingSphere;
     DrawRange drawRange;
-    Json userData;
     uint32_t version = 0;  // bumped when attributes / index are replaced
+    Json userData;
     std::shared_ptr<void> renderData_;  // renderer-private (wireframe edges...)
     std::shared_ptr<void> tbnData_;     // renderer-private (normal-mapping vertex buffer)
 

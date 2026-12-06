@@ -22,10 +22,10 @@ class BufferAttribute {
 public:
     std::string name;
     AttributeType type = AttributeType::Float32;
+    bool normalized = false;  // (next to type: no padding)
+    Usage usage = StaticDrawUsage;
     int itemSize = 1;
     int count = 0;
-    bool normalized = false;
-    Usage usage = StaticDrawUsage;
     VersionFlag needsUpdate;  // attribute.needsUpdate = true
     uint32_t version() const { return needsUpdate.value; }
     // Range of components changed since the last upload (count = -1: everything).

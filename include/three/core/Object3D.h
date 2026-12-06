@@ -70,7 +70,6 @@ public:
     const unsigned id;
     std::string uuid;  // generated lazily by getUUID()
     std::string name;
-    ObjectType type = ObjectType::Object3D;
 
     Object3D* parent = nullptr;
     std::vector<Ptr<Object3D>> children;
@@ -86,6 +85,7 @@ public:
     Matrix4 modelViewMatrix;  // camera.matrixWorldInverse * matrixWorld (set by the renderer)
     Matrix3 normalMatrix;
 
+    ObjectType type = ObjectType::Object3D;  // (next to the bools below: no padding)
     bool matrixAutoUpdate;
     bool matrixWorldAutoUpdate;
     bool matrixWorldNeedsUpdate = false;
