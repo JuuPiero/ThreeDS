@@ -630,6 +630,92 @@ struct Renderer::Impl {
         else bindArrayBuffer(a->glBuffer_);
         return a->type == AttributeType::Float32 ? GL_FLOAT : GL_UNSIGNED_BYTE;
     }
+    // ---------------------------------------------------------------- vertex compression
+    // Quantized copy of a static attribute in its own buffer (the float buffer stays for the other paths):
+    // positions int16 x 4 (w = 1, uniform scale + offset), normals int8 x 3 (tight 3-byte records: a loader record
+    // must cover its whole stride, and the PICA normalizes normals), uvs int16 x 2 (scale + offset per axis). Returns false when the attribute isn't packed (draw floats).
+    enum PackKind { PackPos, PackNormal, PackUv };
+    bool bindPacked(BufferAttribute* a, PackKind k) {
+        if (!r->vertexCompression || !a || a->usage != StaticDrawUsage || a->count <= 0 || a->count > 65535) return false;
+        if (a->itemSize != (k == PackUv ? 2 : 3)) return false;
+        if (a->glPacked_ && a->glPackedVersion_ == a->version()) {
+            bindArrayBuffer(a->glPacked_);
+            return true;
+        }
+        const int n = a->count;
+        std::vector<uint8_t> out;
+        if (k == PackPos) {
+            float mn[3] = {1e30f, 1e30f, 1e30f}, mx[3] = {-1e30f, -1e30f, -1e30f};
+            for (int v = 0; v < n; v++)
+                for (int c = 0; c < 3; c++) {
+                    float x = a->getComponent(v, c);
+                    mn[c] = std::min(mn[c], x);
+                    mx[c] = std::max(mx[c], x);
+                }
+            float half = 0, ctr[3];
+            for (int c = 0; c < 3; c++) {
+                ctr[c] = (mn[c] + mx[c]) * 0.5f;
+                half = std::max(half, (mx[c] - mn[c]) * 0.5f);
+            }
+            const float sc = half > 0 ? half / 32767.0f : 1.0f;
+            a->glPack_[0] = sc;
+            a->glPack_[1] = ctr[0];
+            a->glPack_[2] = ctr[1];
+            a->glPack_[3] = ctr[2];
+            out.resize((size_t)n * 8);
+            int16_t* q = (int16_t*)out.data();
+            for (int v = 0; v < n; v++) {
+                for (int c = 0; c < 3; c++) {
+                    float t = (a->getComponent(v, c) - ctr[c]) / sc;
+                    t = std::max(-32767.0f, std::min(32767.0f, t));
+                    q[v * 4 + c] = (int16_t)(t < 0 ? t - 0.5f : t + 0.5f);
+                }
+                q[v * 4 + 3] = 1;
+            }
+        } else if (k == PackNormal) {
+            out.resize((size_t)n * 3);
+            int8_t* q = (int8_t*)out.data();
+            for (int v = 0; v < n; v++) {
+                float x = a->getComponent(v, 0), y = a->getComponent(v, 1), z = a->getComponent(v, 2);
+                float l = std::sqrt(x * x + y * y + z * z);
+                float inv = l > 0 ? 127.0f / l : 0.0f;
+                float t[3] = {x * inv, y * inv, z * inv};
+                for (int c = 0; c < 3; c++) q[v * 3 + c] = (int8_t)(t[c] < 0 ? t[c] - 0.5f : t[c] + 0.5f);
+            }
+        } else {
+            float mn[2] = {1e30f, 1e30f}, mx[2] = {-1e30f, -1e30f};
+            for (int v = 0; v < n; v++)
+                for (int c = 0; c < 2; c++) {
+                    float x = a->getComponent(v, c);
+                    mn[c] = std::min(mn[c], x);
+                    mx[c] = std::max(mx[c], x);
+                }
+            float sc[2], ctr[2];
+            for (int c = 0; c < 2; c++) {
+                ctr[c] = (mn[c] + mx[c]) * 0.5f;
+                float half = (mx[c] - mn[c]) * 0.5f;
+                sc[c] = half > 0 ? half / 32767.0f : 1.0f;
+            }
+            a->glPack_[0] = sc[0];
+            a->glPack_[1] = sc[1];
+            a->glPack_[2] = ctr[0];
+            a->glPack_[3] = ctr[1];
+            out.resize((size_t)n * 4);
+            int16_t* q = (int16_t*)out.data();
+            for (int v = 0; v < n; v++)
+                for (int c = 0; c < 2; c++) {
+                    float t = (a->getComponent(v, c) - ctr[c]) / sc[c];
+                    t = std::max(-32767.0f, std::min(32767.0f, t));
+                    q[v * 2 + c] = (int16_t)(t < 0 ? t - 0.5f : t + 0.5f);
+                }
+        }
+        if (!a->glPacked_) glGenBuffers(1, &a->glPacked_);
+        bindArrayBuffer(a->glPacked_);
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)out.size(), out.data(), GL_STATIC_DRAW);
+        a->glPackedVersion_ = a->version();
+        return true;
+    }
+
     // Index buffer: 8 / 16-bit as is, 32-bit converted to 16-bit (indices must be < 65536).
     GLenum bindIndex(BufferAttribute* idx) {
         if (!idx->glBuffer_ || idx->glVersion_ != idx->version()) {
@@ -2057,11 +2143,16 @@ struct Renderer::Impl {
     void drawGeometry(BufferGeometry& g, int start, int count, const float* positions, const float* normals, bool useColors,
                       int texUnits, bool positionsBound = false) {
         BufferAttribute* pos = g.position;
+        bool packedPos = false;
+        uint8_t packedUnits = 0;  // texture units whose texture matrix gets the uv dequantization
         if (positionsBound) {
             // streamPositions() set the vertex pointer
         } else if (positions) {
             bindArrayBuffer(0);
             glVertexPointer(3, GL_FLOAT, 0, positions);
+        } else if (bindPacked(pos, PackPos)) {
+            glVertexPointer(4, GL_SHORT, 8, nullptr);
+            packedPos = true;
         } else {
             GLenum t = bindAttribute(pos);
             glVertexPointer(pos->itemSize, t, 0, nullptr);
@@ -2072,6 +2163,8 @@ struct Renderer::Impl {
             if (normals) {
                 bindArrayBuffer(0);
                 glNormalPointer(GL_FLOAT, 0, normals);
+            } else if (bindPacked(g.normal, PackNormal)) {
+                glNormalPointer(GL_BYTE, 3, nullptr);
             } else {
                 GLenum t = bindAttribute(g.normal);
                 glNormalPointer(t, 0, nullptr);
@@ -2091,9 +2184,23 @@ struct Renderer::Impl {
         for (int u = 0; u < 3; u++) {
             BufferAttribute* uv = ((uv1Units >> u) & 1) && g.uv1 ? g.uv1 : g.uv;
             if (u < texUnits && uv) {
-                GLenum t = bindAttribute(uv);
-                glClientActiveTexture(GL_TEXTURE0 + u);
-                glTexCoordPointer(2, t, uv->itemSize * (t == GL_FLOAT ? 4 : 1), nullptr);
+                if (bindPacked(uv, PackUv)) {
+                    glClientActiveTexture(GL_TEXTURE0 + u);
+                    glTexCoordPointer(2, GL_SHORT, 4, nullptr);
+                    if (!(u == 0 && texGen0 > 0)) {  // generated coordinates ignore the array
+                        const float* p = uv->glPack_;
+                        float m[16] = {p[0], 0, 0, 0, 0, p[1], 0, 0, 0, 0, 1, 0, p[2], p[3], 0, 1};
+                        setActiveUnit(u);
+                        glMatrixMode(GL_TEXTURE);
+                        glPushMatrix();
+                        glMultMatrixf(m);
+                        packedUnits |= (uint8_t)(1u << u);
+                    }
+                } else {
+                    GLenum t = bindAttribute(uv);
+                    glClientActiveTexture(GL_TEXTURE0 + u);
+                    glTexCoordPointer(2, t, uv->itemSize * (t == GL_FLOAT ? 4 : 1), nullptr);
+                }
                 enableTc(u, true);
             } else {
                 enableTc(u, false);
@@ -2104,15 +2211,33 @@ struct Renderer::Impl {
         long e = std::min<long>(total, (long)g.drawRange.start + (long)g.drawRange.count);
         if (count >= 0) e = std::min<long>(e, (long)start + count);
         int n = (int)(e - s);
-        if (n <= 0) return;
-        if (g.index) {
-            GLenum it = bindIndex(g.index.get());
-            size_t es = it == GL_UNSIGNED_BYTE ? 1 : 2;
-            glDrawElements(GL_TRIANGLES, n, it, (const void*)(s * es));
-        } else {
-            glDrawArrays(GL_TRIANGLES, s, n);
+        if (n > 0) {
+            glMatrixMode(GL_MODELVIEW);
+            if (packedPos) {
+                const float* p = pos->glPack_;
+                float m[16] = {p[0], 0, 0, 0, 0, p[0], 0, 0, 0, 0, p[0], 0, p[1], p[2], p[3], 1};
+                glPushMatrix();
+                glMultMatrixf(m);
+            }
+            if (g.index) {
+                GLenum it = bindIndex(g.index.get());
+                size_t es = it == GL_UNSIGNED_BYTE ? 1 : 2;
+                glDrawElements(GL_TRIANGLES, n, it, (const void*)(s * es));
+            } else {
+                glDrawArrays(GL_TRIANGLES, s, n);
+            }
+            countDraw(n, 0);
+            if (packedPos) glPopMatrix();
         }
-        countDraw(n, 0);
+        if (packedUnits) {
+            for (int u = 0; u < 3; u++)
+                if (packedUnits & (1u << u)) {
+                    setActiveUnit(u);
+                    glMatrixMode(GL_TEXTURE);
+                    glPopMatrix();
+                }
+            glMatrixMode(GL_MODELVIEW);
+        }
     }
 
     // Client-array draw of the scratch buffers (view-space quads for lines / points).

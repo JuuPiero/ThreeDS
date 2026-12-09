@@ -94,6 +94,13 @@ third_party/                    stb_image.h, font8x8_basic.h
   material ambient / diffuse / litScale (1, 2, 4 from ambient + light registers in `setupLights`), stage 0
   scale = litScale. This is what makes a white InstancedMesh + instance colors match Meshes with colored
   materials (<= 3/255). Toon and baked (lines / points) colors keep the old path.
+- **Vertex compression** (`renderer.vertexCompression`, default on; `bindPacked` in Renderer.cpp, used only by
+  `drawGeometry`): StaticDrawUsage attributes get a second GL buffer `BufferAttribute::glPacked_` (+ `glPack_`
+  dequantization, `glPackedVersion_`, deleted by the buffer-delete hook): positions int16 x 4 (w = 1; uniform scale +
+  offset pushed onto the modelview stack around the draw), normals int8 x 3 in **tight 3-byte records** (a PICA loader
+  record must cover its whole stride: `vertexLoaderPadding(3, 4)` is unrepresentable), uvs int16 x 2 (scale + offset
+  pushed onto the unit's texture matrix, except unit 0 under texgen). Every other path keeps binding the float buffer
+  (`bindAttribute`): a geometry shared by FF and shader materials has both buffers.
 - **GPU skinning** (Renderer "GPU skinning" section, `renderer.gpuSkinning`, default on): SkinnedMeshes whose
   materials are all plain built-ins (no morph weights, normal / bump map, lightMap / aoMap, wireframe, shaders)
   skip CPU skinning in projectObject. `skin.v.pica`: `bones[78]` = 26 eye-space 3x4 matrices

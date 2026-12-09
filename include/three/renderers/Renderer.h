@@ -44,6 +44,11 @@ public:
     bool sortObjects = true;
     // GPU skinning (the `skin` vertex shader) for SkinnedMeshes with plain built-in materials; false = always on the CPU.
     bool gpuSkinning = true;
+    // Static meshes drawn by the fixed-function path use quantized copies of their attributes: positions int16
+    // (uniform scale + offset folded into the modelview), normals int8 x 3, uvs int16 (scale + offset in the texture
+    // matrix): 32 -> 15 bytes per vertex of GPU memory / vertex fetch. Dynamic (DynamicDrawUsage) attributes,
+    // CPU-skinned positions and shader / instanced paths keep floats.
+    bool vertexCompression = true;
     // Light intensity units. 1/PI = three.js r155+ (physically based units: a directional light
     // of intensity PI gives the full material color); 1 = the legacy (pre-r155) look.
     float lightIntensityScale = 0.31830988618f;

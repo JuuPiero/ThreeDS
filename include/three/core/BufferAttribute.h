@@ -87,6 +87,11 @@ public:
     mutable unsigned glBuffer_ = 0;
     mutable uint32_t glVersion_ = 0xFFFFFFFFu;
     mutable unsigned glAux_ = 0;      // renderer-specific: index element size in bytes (1 / 2), NOT a GL name
+    // vertex compression (Renderer::vertexCompression): GL buffer of the quantized copy of a static attribute and its
+    // dequantization (positions: uniform scale + offset xyz; uvs: scale xy + offset xy)
+    mutable float glPack_[4] = {1, 0, 0, 0};
+    mutable unsigned glPacked_ = 0;
+    mutable uint32_t glPackedVersion_ = 0xFFFFFFFFu;
 
 protected:
     std::vector<uint8_t> bytes_;

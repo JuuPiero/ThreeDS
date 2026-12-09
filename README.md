@@ -435,6 +435,11 @@ Biến đổi lại một khối 24 đỉnh trên CPU tốn ~12 µs (đọc / gh
   target đang dùng, normal map / bump map, `lightMap` / `aoMap` (uv1), material ShaderMaterial / wireframe /
   MeshNormalMaterial, khi vẽ shadow map, và khi bóng phẳng của đèn point / spot cần đỉnh trên CPU (bóng phẳng
   của đèn hướng thì vẽ bằng shader). Đo trong Citra (Pia, 50 con cáo Fox.glb 1728 đỉnh): CPU 4,6 fps → GPU 19,9 fps.
+- **Nén vertex** (`renderer.vertexCompression = true`, mặc định): mesh tĩnh (attribute `StaticDrawUsage`) vẽ bằng
+  pipeline cố định dùng bản lượng tử hoá trên GPU — position int16 (scale đồng nhất + offset gộp vào modelview),
+  normal int8 (PICA tự chuẩn hoá), uv int16 (scale + offset gộp vào texture matrix): 32 → 15 byte mỗi đỉnh, ít RAM
+  linear và ít băng thông đọc đỉnh hơn. Sai số: 1/65534 kích thước mesh (position), 1/127 (hướng normal). Attribute
+  động, position skin trên CPU, ShaderMaterial và instancing vẫn dùng float (bản float vẫn được giữ cho các đường đó).
 - **Fragment shader GLSL bị giới hạn bởi phần cứng**: được dịch thành tối đa 6 tầng combiner (TEV),
   không có phép toán tùy ý theo pixel (tọa độ texture phải là varying, không vòng lặp phụ thuộc
   pixel...); vertex shader tối đa 512 lệnh PICA. Shader vượt giới hạn báo lỗi rõ ràng lúc build.
