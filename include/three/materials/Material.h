@@ -112,6 +112,10 @@ public:
     float aoMapIntensity = 1;
     Ptr<Texture> lightMap;
     float lightMapIntensity = 1;
+    // ThreeDS: the lightmap texel t encodes irradiance E as t = sqrt(E / 4pi) (diffuse factor E / pi = 4 t^2: 8-bit
+    // textures, combiner scales 1 / 2 / 4); it is read with uv1 (uv when the geometry has none) * xy + zw of
+    // lightMapScaleOffset (one atlas, a placement per renderer: Unity's lightmapScaleOffset)
+    float lightMapScaleOffset[4] = {1, 1, 0, 0};
     // Environment map (CubeTexture / equirectangular texture converted to a cube): reflection
     // through cube-map texgen on PICA unit 0 (per-vertex reflection vector).
     Ptr<Texture> envMap;
@@ -132,6 +136,10 @@ public:
     float aoMapIntensity = 1;
     Ptr<Texture> lightMap;
     float lightMapIntensity = 1;
+    // ThreeDS: the lightmap texel t encodes irradiance E as t = sqrt(E / 4pi) (diffuse factor E / pi = 4 t^2: 8-bit
+    // textures, combiner scales 1 / 2 / 4); it is read with uv1 (uv when the geometry has none) * xy + zw of
+    // lightMapScaleOffset (one atlas, a placement per renderer: Unity's lightmapScaleOffset)
+    float lightMapScaleOffset[4] = {1, 1, 0, 0};
     // Tangent-space normal map: PICA fragment-lighting bump mapping (tangents from the
     // geometry's `tangent` attribute or computeTangents()). normalScale: x / y > 0 (scales the
     // map's xy on the CPU when the image is kept; see README).

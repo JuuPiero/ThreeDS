@@ -1325,12 +1325,17 @@ struct Renderer::Impl {
         }
         litScale = bound <= 1.002f ? 1.0f : bound <= 2.004f ? 2.0f : 4.0f;
         uploadedCount = -1;
-        if (!perObjectLights) {
-            int idx[8];
-            int n = (int)slots.size();
-            for (int i = 0; i < n; i++) idx[i] = i;
-            uploadSlots(idx, n);
-        }
+        if (!perObjectLights) uploadAllSlots(false);
+    }
+
+    // Every slot (at most 8 when !perObjectLights); `noSky`: without the hemisphere slots (lightmapped draws: the
+    // lightmap holds the sky light).
+    void uploadAllSlots(bool noSky) {
+        int idx[8];
+        int n = 0;
+        for (int i = 0; i < (int)slots.size() && n < 8; i++)
+            if (!noSky || slots[i].light) idx[n++] = i;
+        uploadSlots(idx, n);
     }
 
     void uploadSlots(const int* idx, int n) {
@@ -1372,7 +1377,7 @@ struct Renderer::Impl {
     }
 
     // With more than 8 light slots: the 8 most influential for this object.
-    void selectLights(const Object3D& obj) {
+    void selectLights(const Object3D& obj, bool noSky = false) {
         Vector3 c;
         c.setFromMatrixPosition(obj.matrixWorld);
         int best[8];
@@ -1380,6 +1385,7 @@ struct Renderer::Impl {
         int n = 0;
         for (int i = 0; i < (int)slots.size(); i++) {
             const LightSlot& s = slots[i];
+            if (noSky && !s.light) continue;
             float score = s.always ? 1e30f : s.strength / (1.0f + s.world.distanceToSquared(c));
             if (n < 8) {
                 best[n] = i;
@@ -1422,6 +1428,10 @@ struct Renderer::Impl {
         setLighting(lit);
         TevProg p;
         int unit = 0;
+        uv1Units = 0;
+        bool noSky = false;  // lightmapped lit draw: without the hemisphere (sky) light slots
+        int lmUnit = -1;               // unit of the lightmap (texture matrix = lightMapScaleOffset)
+        const float* lmSO = nullptr;
         Texture* units[3] = {nullptr, nullptr, nullptr};
         // environment map: cube map on unit 0 (the only unit with cube maps) + reflection texgen
         const Euler* envRot = nullptr;
@@ -1445,25 +1455,67 @@ struct Renderer::Impl {
             // it again, so the clamp of the lighting output does not happen before the color
             // (exact while the light sum stays <= litScale; 8-bit lighting precision / litScale)
             float ls = (vertexColor || instanceColor) && !bakedColor && m.type != MaterialType::MeshToon ? litScale : 1.0f;
-            applyLitMaterial(lm, ls);
-            // stage 0: lit color * vertex color, alpha = vertex alpha * opacity
-            Stage& s0 = p.add();
-            if (m.type == MaterialType::MeshToon) {
-                s0.src[0] = GL_FRAGMENT_PRIMARY_COLOR_3DS;
-                s0.src[1] = GL_FRAGMENT_SECONDARY_COLOR_3DS;
-                s0.src[2] = GL_PRIMARY_COLOR;
-                s0.func = GL_ADD_MULTIPLY_3DS;
-            } else {
-                s0.src[0] = GL_FRAGMENT_PRIMARY_COLOR_3DS;
-                s0.src[1] = GL_PRIMARY_COLOR;
-                s0.func = GL_MODULATE;
-                s0.scale = ls;
-            }
-            s0.srcA[0] = GL_PRIMARY_COLOR;
-            s0.srcA[1] = GL_CONSTANT;
-            s0.funcA = GL_MODULATE;
-            s0.color[3] = opacity;
+            // baked lightmap (uv1): the map unit first (stage order below is independent of unit order)
             int mapU = useUnit(m.map.get());
+            int lmU = m.type != MaterialType::MeshToon && !bakedColor ? useUnit(lm.lightMap.get()) : -1;
+            if (lmU >= 0) {
+                uv1Units |= (uint8_t)(1u << lmU);
+                noSky = true;
+                lmUnit = lmU;
+                lmSO = lm.lightMapScaleOffset;
+            }
+            if (lmU >= 0) {
+                // diffuse = albedo * (E_lightmap / pi + realtime lights); the lightmap texel t encodes E / pi = 4 t^2
+                // (8-bit textures: sqrt keeps the precision of dark texels, x4 the highlights). The lighting runs
+                // at 1/4 (material / 4, no ambient: the bake holds the sky) and the stages scale back by 4:
+                //   A = t * albedo, B = (A * t + lit / 4) * 4  (exact before the final clamp to 1)
+                applyLitMaterial(lm, 4.0f, true);
+                Color base = diffuseBase(lm);
+                float k = sat(lm.lightMapIntensity);
+                Stage& a = p.add();
+                a.src[0] = texSrc[lmU];
+                a.src[1] = GL_CONSTANT;
+                a.func = GL_MODULATE;
+                a.color[0] = sat(base.r) * k;
+                a.color[1] = sat(base.g) * k;
+                a.color[2] = sat(base.b) * k;
+                a.srcA[0] = GL_PRIMARY_COLOR;
+                Stage& b = p.add();
+                b.src[0] = GL_PREVIOUS;
+                b.src[1] = texSrc[lmU];
+                b.src[2] = GL_FRAGMENT_PRIMARY_COLOR_3DS;
+                b.func = GL_MULTIPLY_ADD_3DS;
+                b.scale = 4;
+                b.srcA[0] = GL_PRIMARY_COLOR;
+                b.srcA[1] = GL_CONSTANT;
+                b.funcA = GL_MODULATE;
+                b.color[3] = opacity;
+                if (vertexColor || instanceColor) {
+                    Stage& c = p.add();
+                    c.src[0] = GL_PREVIOUS;
+                    c.src[1] = GL_PRIMARY_COLOR;
+                    c.func = GL_MODULATE;
+                }
+            } else {
+                applyLitMaterial(lm, ls);
+                // stage 0: lit color * vertex color, alpha = vertex alpha * opacity
+                Stage& s0 = p.add();
+                if (m.type == MaterialType::MeshToon) {
+                    s0.src[0] = GL_FRAGMENT_PRIMARY_COLOR_3DS;
+                    s0.src[1] = GL_FRAGMENT_SECONDARY_COLOR_3DS;
+                    s0.src[2] = GL_PRIMARY_COLOR;
+                    s0.func = GL_ADD_MULTIPLY_3DS;
+                } else {
+                    s0.src[0] = GL_FRAGMENT_PRIMARY_COLOR_3DS;
+                    s0.src[1] = GL_PRIMARY_COLOR;
+                    s0.func = GL_MODULATE;
+                    s0.scale = ls;
+                }
+                s0.srcA[0] = GL_PRIMARY_COLOR;
+                s0.srcA[1] = GL_CONSTANT;
+                s0.funcA = GL_MODULATE;
+                s0.color[3] = opacity;
+            }
             if (mapU >= 0) {
                 Stage& s = p.add();
                 s.src[0] = s.srcA[0] = GL_PREVIOUS;
@@ -1537,11 +1589,35 @@ struct Renderer::Impl {
                 const MeshBasicMaterial& bm = static_cast<const MeshBasicMaterial&>(m);
                 int aoU = useUnit(bm.aoMap.get());
                 if (aoU >= 0) {  // prev * ao (red channel)
+                    uv1Units |= (uint8_t)(1u << aoU);
                     Stage& s = p.add();
                     s.src[0] = GL_PREVIOUS;
                     s.src[1] = texSrc[aoU];
                     s.op[1] = GL_SRC_R_3DS;
                     s.func = GL_MODULATE;
+                }
+                int lmU = bakedColor ? -1 : useUnit(bm.lightMap.get());
+                if (lmU >= 0) {
+                    // prev * E / pi with E / pi = 4 t^2 (see the lit path): (prev * t * 2) * t * 2, exact before the
+                    // final clamp (the first product only clamps when the result is > 1 anyway)
+                    lmUnit = lmU;
+                    lmSO = bm.lightMapScaleOffset;
+                    uv1Units |= (uint8_t)(1u << lmU);
+                    float k = sat(bm.lightMapIntensity);
+                    for (int i = 0; i < 2; i++) {
+                        Stage& s = p.add();
+                        s.src[0] = GL_PREVIOUS;
+                        s.src[1] = texSrc[lmU];
+                        s.func = GL_MODULATE;
+                        s.scale = 2;
+                    }
+                    if (k < 1) {  // lightMapIntensity < 1: one more factor
+                        Stage& s = p.add();
+                        s.src[0] = GL_PREVIOUS;
+                        s.src[1] = GL_CONSTANT;
+                        s.func = GL_MODULATE;
+                        s.color[0] = s.color[1] = s.color[2] = k;
+                    }
                 }
             }
             if (env) addEnvStages(p, m);
@@ -1565,7 +1641,12 @@ struct Renderer::Impl {
         for (int u = 0; u < 3; u++) {
             if (units[u]) {
                 bindTexture(u, units[u]);
-                setTextureMatrix(u, units[u]);
+                if (u == lmUnit && lmSO) {
+                    const float m[16] = {lmSO[0], 0, 0, 0, 0, lmSO[1], 0, 0, 0, 0, 1, 0, lmSO[2], lmSO[3], 0, 1};
+                    loadTextureMatrix(u, m);
+                } else {
+                    setTextureMatrix(u, units[u]);
+                }
             }
         }
         for (int u = 0; u < 3; u++) unitTex[u] = units[u];
@@ -1600,7 +1681,8 @@ struct Renderer::Impl {
             std::printf("ThreeDS: material '%s' needs more than 6 combiner stages: last stages dropped\n", m.name.c_str());
         }
         if (lit) {
-            if (perObjectLights && curObject) selectLights(*curObject);
+            if (perObjectLights && curObject) selectLights(*curObject, noSky);
+            else if (!perObjectLights) uploadAllSlots(noSky);
             setShadowLight(shl ? shl->light : nullptr);
         }
         if (planarActive && curObject && !forceUnlit) {
@@ -1613,6 +1695,7 @@ struct Renderer::Impl {
         currentUnits = unit;
     }
     int currentUnits = 0;
+    uint8_t uv1Units = 0;  // texture units of the last setMaterial reading uv1 (lightMap, aoMap) when the geometry has it
     bool overflowWarned = false;
     Texture* unitTex[3] = {nullptr, nullptr, nullptr};  // textures of the last setMaterial
     bool unit0Env = false;                              // unit 0 = environment cube map
@@ -1766,7 +1849,16 @@ struct Renderer::Impl {
         }
     }
 
-    void applyLitMaterial(const MeshLitMaterial& m, float lightScale) {
+    // Diffuse color of a lit material before lighting (metals have none, like three.js).
+    static Color diffuseBase(const MeshLitMaterial& m) {
+        Color base = m.color;
+        if (m.type == MaterialType::MeshStandard || m.type == MaterialType::MeshPhysical)
+            base.multiplyScalar(1 - sat(static_cast<const MeshStandardMaterial&>(m).metalness));
+        return base;
+    }
+
+    // `noAmbient`: the material ignores the ambient light (lightmapped: the bake holds the sky).
+    void applyLitMaterial(const MeshLitMaterial& m, float lightScale, bool noAmbient = false) {
         const float inv = 1.0f / lightScale;
         float amb[4], dif[4], spe[4] = {0, 0, 0, 1}, emi[4] = {0, 0, 0, 1};
         float shin = 0;
@@ -1793,6 +1885,7 @@ struct Renderer::Impl {
         }
         amb[0] = sat(base.r) * inv; amb[1] = sat(base.g) * inv; amb[2] = sat(base.b) * inv; amb[3] = 1;
         dif[0] = amb[0]; dif[1] = amb[1]; dif[2] = amb[2]; dif[3] = 1;
+        if (noAmbient) amb[0] = amb[1] = amb[2] = 0;
         bool toon = m.type == MaterialType::MeshToon;
         if (toon) {
             // diffuse through the specular path: D0(L.N) = gradient, specular color = base
@@ -1981,7 +2074,7 @@ struct Renderer::Impl {
             enableArray(GL_COLOR_ARRAY, arrColor, false);
         }
         for (int u = 0; u < 3; u++) {
-            BufferAttribute* uv = (u > 0 && g.uv1 && false) ? g.uv1 : g.uv;
+            BufferAttribute* uv = ((uv1Units >> u) & 1) && g.uv1 ? g.uv1 : g.uv;
             if (u < texUnits && uv) {
                 GLenum t = bindAttribute(uv);
                 glClientActiveTexture(GL_TEXTURE0 + u);

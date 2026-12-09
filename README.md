@@ -414,8 +414,12 @@ Biến đổi lại một khối 24 đỉnh trên CPU tốn ~12 µs (đọc / gh
   `normalScale` cần ảnh còn trên CPU.
 - **Tối đa 3 texture mỗi vật liệu** (PICA có 3 unit): envMap / shadow map (unit 0), `map`, rồi
   `specularMap` / `emissiveMap` / `aoMap` (chỉ Basic), normal map, `alphaMap`; texture thừa bị bỏ qua.
-  `lightMap` chưa được dùng. **Tối đa 6 tầng combiner**: map + specular + emissive + env + tone mapping
+  `lightMap` (Basic / Lambert / Phong / Standard, đọc `uv1` — xem dưới). **Tối đa 6 tầng combiner**: map + specular + emissive + env + tone mapping
   có thể vượt — tầng cuối bị bỏ (in cảnh báo một lần).
+- **`lightMap`** (ánh sáng bake): texel lưu `t = sqrt(E / 4π)` (E = irradiance như three.js) vì texture 8 bit
+  không chứa được E/π > 1; combiner tính `E/π · albedo = 4t² · albedo` (dải 0 – 4), rồi cộng đèn realtime
+  (fragment lighting chạy ở 1/4, không ambient / sky). Thêm `lightMapScaleOffset[4]` (= `lightmapScaleOffset`
+  của Unity: uv1 × xy + zw, đặt làm ma trận texture của unit) để nhiều vật dùng chung một trang. Mesh cần `uv1`.
 - **8 đèn mỗi lần vẽ** (xem trên); màu đèn / vật liệu bị kẹp vào [0, 1] (thanh ghi 8 bit), nên ánh
   sáng mạnh hơn bão hòa sớm hơn three.js; `shininess` tối đa 128.
 - **Tone mapping** chỉ áp lên giá trị đã bị kẹp ở 1 (vùng sáng > 1 không được nén lại như three.js);
