@@ -92,6 +92,7 @@ int main() {
             current = next;
             nextSwitch = t + 4;
         }
+        if (down & KEY_Y) renderer.gpuSkinning = !renderer.gpuSkinning;
         u64 t0 = svcGetSystemTick();
         if (foxMixer) foxMixer->update(dt);
         if (tentacleMixer) tentacleMixer->update(dt);
@@ -117,8 +118,8 @@ int main() {
             const char* names[] = {"Survey", "Walk", "Run"};
             for (size_t i = 0; i < clips.size() && n < 200; i++)
                 n += snprintf(buf + n, sizeof(buf) - n, "%s%-7s w=%.2f\n", (int)i == current ? ">" : " ", names[i], clips[i]->getEffectiveWeight());
-            snprintf(buf + n, sizeof(buf) - n, "\nanim+skin %.2f ms\nrender    %.2f ms\nframe     %.2f ms\ncalls %u tris %u\n\nA: next clip", animMs,
-                     renderMs, frameMs, calls, tris);
+            snprintf(buf + n, sizeof(buf) - n, "\nanim+skin %.2f ms\nrender    %.2f ms\nframe     %.2f ms\ncalls %u tris %u\nskinning %s\n\nA: next clip\nY: GPU / CPU skinning", animMs,
+                     renderMs, frameMs, calls, tris, renderer.gpuSkinning ? "GPU" : "CPU");
             c.fillStyle = Color(0xffffff);
             c.fillText(buf, 8, 36, 1);
             if (!error.empty()) {
@@ -136,11 +137,13 @@ int main() {
         renderMs = renderMs * 0.9 + ms(t2 - t1) * 0.1;
         frameMs = frameMs * 0.9 + ms(now - lastFrame) * 0.1;
         lastFrame = now;
-        if (++frame == 300) {
-            char line[160];
-            snprintf(line, sizeof(line), "gltf_skinning: anim %.2f ms, render(top, incl. skinning) %.2f ms, frame %.2f ms, err=%s", animMs,
-                     renderMs, frameMs, error.c_str());
+        // logs at frames 300 (GPU skinning) and 600 (CPU skinning: switched at 300, back at 600)
+        if (++frame == 300 || frame == 600) {
+            char line[200];
+            snprintf(line, sizeof(line), "gltf_skinning: %s skinning: anim %.2f ms, render(top, incl. skinning) %.2f ms, frame %.2f ms, err=%s",
+                     renderer.gpuSkinning ? "GPU" : "CPU", animMs, renderMs, frameMs, error.c_str());
             svcOutputDebugString(line, (int)strlen(line));
+            renderer.gpuSkinning = !renderer.gpuSkinning;
         }
     }
     romfsExit();

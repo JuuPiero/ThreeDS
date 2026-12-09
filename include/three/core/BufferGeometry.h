@@ -42,6 +42,7 @@ public:
     Json userData;
     std::shared_ptr<void> renderData_;  // renderer-private (wireframe edges...)
     std::shared_ptr<void> tbnData_;     // renderer-private (normal-mapping vertex buffer)
+    std::shared_ptr<void> skinData_;    // renderer-private (GPU skinning partitions)
 
     // Fast access to the attributes the renderer uses (kept in sync by setAttribute).
     BufferAttribute* position = nullptr;

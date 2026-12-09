@@ -1,0 +1,149 @@
+; ThreeDS skin: vertex shader of GPU-skinned SkinnedMesh draws (Renderer "GPU skinning").
+; The geometry is split into partitions of at most 26 bones (RenderUtils::buildSkinPartitions);
+; `bones` holds rows 0..2 of each partition bone's eye-space matrix
+;   view * mesh.matrixWorld * bindMatrixInverse * bone.matrixWorld * boneInverse * bindMatrix
+; (computed on the CPU per draw). Per vertex: 4 influences, inidx = 3 * local bone index
+; (unsigned bytes), inwgt = weights * 255 (unsigned bytes, summing to 255). Position and normal
+; are blended like three.js's skinning chunks (normals through the matrices, renormalized).
+;
+; Same outputs as lit_inst / Opengl3DS's ff_lit, so PICA fragment lighting, fog and the
+; combiners set up by the fixed-function material path work unchanged.
+
+.fvec proj[4], tm0[3], tm1[2], tm2[2], sel
+.fvec bones[78]
+
+.constf myconst(0.0, 1.0, -1.0, 0.5)
+.constf wscale(0.003921569, 0.0, 0.0, 0.0)
+.alias  zeros myconst.xxxx
+.alias  ones  myconst.yyyy
+.alias  half  myconst.wwww
+
+.out outpos position
+.out outclr color
+.out outtc0 texcoord0.xy
+.out outtc0w texcoord0w o2.w
+.out outtc1 texcoord1
+.out outtc2 texcoord2
+.out outview view
+.out outnq normalquat
+
+.in inpos v0
+.in innrm v1
+.in inuv v2
+.in inclr v3
+.in inidx v4
+.in inwgt v5
+
+.proc main
+	mov r0, inpos
+	mov r0.w, ones
+	mov r3, innrm
+	mul r5, wscale.xxxx, inwgt
+
+	; influences 0 and 1
+	mova a0.xy, inidx.xy
+	dp4 r1.x, bones[a0.x], r0
+	dp4 r1.y, bones[a0.x+1], r0
+	dp4 r1.z, bones[a0.x+2], r0
+	mul r2.xyz, r5.xxx, r1.xyz
+	dp3 r1.x, bones[a0.x], r3
+	dp3 r1.y, bones[a0.x+1], r3
+	dp3 r1.z, bones[a0.x+2], r3
+	mul r14.xyz, r5.xxx, r1.xyz
+	dp4 r1.x, bones[a0.y], r0
+	dp4 r1.y, bones[a0.y+1], r0
+	dp4 r1.z, bones[a0.y+2], r0
+	mad r2.xyz, r5.yyy, r1.xyz, r2.xyz
+	dp3 r1.x, bones[a0.y], r3
+	dp3 r1.y, bones[a0.y+1], r3
+	dp3 r1.z, bones[a0.y+2], r3
+	mad r14.xyz, r5.yyy, r1.xyz, r14.xyz
+
+	; influences 2 and 3
+	mova a0.xy, inidx.zw
+	dp4 r1.x, bones[a0.x], r0
+	dp4 r1.y, bones[a0.x+1], r0
+	dp4 r1.z, bones[a0.x+2], r0
+	mad r2.xyz, r5.zzz, r1.xyz, r2.xyz
+	dp3 r1.x, bones[a0.x], r3
+	dp3 r1.y, bones[a0.x+1], r3
+	dp3 r1.z, bones[a0.x+2], r3
+	mad r14.xyz, r5.zzz, r1.xyz, r14.xyz
+	dp4 r1.x, bones[a0.y], r0
+	dp4 r1.y, bones[a0.y+1], r0
+	dp4 r1.z, bones[a0.y+2], r0
+	mad r2.xyz, r5.www, r1.xyz, r2.xyz
+	dp3 r1.x, bones[a0.y], r3
+	dp3 r1.y, bones[a0.y+1], r3
+	dp3 r1.z, bones[a0.y+2], r3
+	mad r14.xyz, r5.www, r1.xyz, r14.xyz
+	mov r2.w, ones
+
+	dp4 outpos.x, proj[0], r2
+	dp4 outpos.y, proj[1], r2
+	dp4 outpos.z, proj[2], r2
+	dp4 outpos.w, proj[3], r2
+
+	; view vector towards the eye (local viewer, as ThreeDS asks the fixed-function path)
+	mov outview, -r2
+
+	mov outclr, inclr
+
+	; eye-space normal, normalized
+	dp3 r6.x, r14, r14
+	rsq r6.x, r6.x
+	mul r14.xyz, r14.xyz, r6.x
+
+	; uv (u, v, 0, 1)
+	mov r4, zeros
+	mov r4.xy, inuv.xy
+	mov r4.w, ones
+	; one full write per output register (the PICA hangs on hardware on partial / repeated output writes)
+	mov r11, zeros
+	dp4 r11.x, tm1[0], r4
+	dp4 r11.y, tm1[1], r4
+	mov outtc1, r11
+	mov r15, zeros
+	dp4 r15.x, tm2[0], r4
+	dp4 r15.y, tm2[1], r4
+	mov outtc2, r15
+
+	; reflection of the view direction: e - 2 (n . e) n, e = normalize(eye)
+	dp3 r12.x, r2, r2
+	rsq r12.x, r12.x
+	mul r12, r2.xyzz, r12.xxxx
+	dp3 r13.x, r14, r12
+	add r13.x, r13.x, r13.x
+	mul r7, r14.xyzz, r13.xxxx
+	add r7, r12, -r7
+	mov r7.w, ones
+
+	; unit 0 source
+	mul r8, sel.xxxx, r4
+	mul r5, sel.yyyy, r2
+	add r8, r8, r5
+	mul r5, sel.zzzz, r7
+	add r8, r8, r5
+	mov r1, zeros
+	dp4 r1.x, tm0[0], r8
+	dp4 r1.y, tm0[1], r8
+	dp4 r1.w, tm0[2], r8
+	mov outtc0, r1   ; texcoord0 + texcoord0.w in one write
+
+	; quaternion rotating (0, 0, 1) onto the normal n (Opengl3DS ff_lit): (n.x, n.y, 0, 1 + n.z)
+	; normalized; n = -Z (degenerate) keeps the identity
+	mov r0, myconst.yxxx
+	add r9, ones, r14.z
+	mul r9, half, r9
+	cmp zeros, ge, ge, r9.x
+	rsq r9, r9.x
+	mul r10, half, r14
+	jmpc cmp.x, degenerate
+
+	rcp r0.z, r9.x
+	mul r0.xy, r10, r9
+
+degenerate:
+	mov outnq, r0
+	end
+.end

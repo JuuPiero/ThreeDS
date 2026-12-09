@@ -25,6 +25,7 @@ extern "C" {
 #include "three/objects/Mesh.h"
 #include "lit_inst_shbin.h"
 #include "lit_tbn_shbin.h"
+#include "skin_shbin.h"
 
 namespace three {
 
@@ -1969,8 +1970,20 @@ struct Renderer::Impl {
             } else if (o.isMesh() || o.isLine() || o.isPoints()) {
                 Drawable& d = static_cast<Drawable&>(o);
                 bool visible = true;
+                SkinGpu* gskin = nullptr;
+                if (o.isSkinnedMesh()) {
+                    SkinnedMesh& sm = static_cast<SkinnedMesh&>(o);
+                    gskin = gpuSkin(sm);
+                    if (gskin) updateSkeleton(*sm.skeleton);
+                }
                 if (o.frustumCulled) {
-                    if (o.isSkinnedMesh()) {
+                    if (gskin) {
+                        Sphere sp;
+                        if (gpuSkinSphere(static_cast<SkinnedMesh&>(o), *gskin, sp)) {
+                            sp.applyMatrix4(o.matrixWorld);
+                            visible = frustum.intersectsSphere(sp);
+                        }
+                    } else if (o.isSkinnedMesh()) {
                         SkinnedMesh& sm = static_cast<SkinnedMesh&>(o);
                         if (sm.skeleton && sm.skinnedPositions.size() > 0) {
                             Sphere sp;
@@ -1984,7 +1997,9 @@ struct Renderer::Impl {
                     }
                 }
                 if (visible && d.geometry && d.geometry->position) {
-                    if (o.isSkinnedMesh()) prepareSkinning(static_cast<SkinnedMesh&>(o));
+                    if (o.isSkinnedMesh()) {
+                        if (!gskin) prepareSkinning(static_cast<SkinnedMesh&>(o));
+                    }
                     else if (o.isMesh() && !o.isInstancedMesh()) static_cast<Mesh&>(o).applyMorphTargets();
                     float z = sortZ ? viewZ(&d) : 0;
                     if (!d.materials.empty() && !d.geometry->groups.empty()) {
@@ -3607,6 +3622,11 @@ struct Renderer::Impl {
                 Mesh& mesh = static_cast<Mesh&>(*d);
                 const BufferAttribute* pos = mesh.geometry->position;
                 const float* sp = nullptr;
+                // GPU-skinned casters of directional lights (an affine flattening): drawn below with the skin shader
+                if (mesh.isSkinnedMesh() && L.w == 0 && gpuSkin(static_cast<SkinnedMesh&>(mesh))) {
+                    planarGpu.push_back(static_cast<SkinnedMesh*>(&mesh));
+                    continue;
+                }
                 if (mesh.isSkinnedMesh()) {
                     SkinnedMesh& skm = static_cast<SkinnedMesh&>(mesh);
                     prepareSkinning(skm);
@@ -3774,8 +3794,22 @@ struct Renderer::Impl {
                 drawSoup(planarSoup.data(), (int)(planarSoup.size() / 3));
                 planarSoup.clear();
             }
+            if (!planarGpu.empty()) {
+                // every triangle (no light-facing selection on the GPU): the stencil test + increment still
+                // darkens each pixel once
+                setMaterial(sm, false, false, false, nullptr, true, nullptr, skinp.program);
+                Matrix4 flat = S, pre;
+                flat.multiplyScalar(1.0f / (std::fabs(S.elements[15]) < 1e-6f ? 1e-6f : S.elements[15]));
+                pre.multiplyMatrices(cam.matrixWorldInverse, flat);
+                for (SkinnedMesh* skm : planarGpu) {
+                    updateSkeleton(*skm->skeleton);
+                    if (SkinGpu* gs = gpuSkin(*skm)) drawSkinnedGpu(*skm, *gs, 0, -1, cam, pre, false);
+                }
+                planarGpu.clear();
+            }
         }
     }
+    std::vector<SkinnedMesh*> planarGpu;
     std::vector<float> planarPos, planarSoup, planarFaceTmp;
     struct FaceNormals {
         uint32_t posVersion = ~0u, idxVersion = ~0u;
@@ -3978,6 +4012,245 @@ struct Renderer::Impl {
         return true;
     }
 
+    // ---------------------------------------------------------------- GPU skinning
+    // SkinnedMeshes whose materials are all plain built-ins skip CPU skinning: the `skin` vertex
+    // shader blends 4 of RenderUtils::kSkinBones eye-space bone matrices per vertex; bigger
+    // skeletons are drawn in partitions (RenderUtils::buildSkinPartitions, cached per geometry
+    // in BufferGeometry::skinData_). Culling uses the bones' bind-pose spheres moved by the pose.
+    // CPU skinning still runs on demand (prepareSkinning) for shadow-map casters, point / spot
+    // planar shadows, morphing meshes, normal maps, lightmaps / ao maps (uv1) and custom shaders.
+    struct SkinProgram {
+        bool tried = false, ok = false;
+        GLuint program = 0, vs = 0;
+        GLint uProj = -1, uTm0 = -1, uTm1 = -1, uTm2 = -1, uSel = -1, uBones = -1;
+        GLint aPos = -1, aNrm = -1, aUv = -1, aColor = -1, aIdx = -1, aWgt = -1;
+    } skinp;
+    struct SkinGpu {
+        uint32_t geometry = ~0u, pos = ~0u, nrm = ~0u, uv = ~0u, col = ~0u, si = ~0u, sw = ~0u, idx = ~0u;
+        int bones = -1;
+        bool color = false, ok = false;
+        GLuint vbo = 0, ibo = 0;
+        RenderUtils::SkinPartitions parts;  // vertices / index freed after the upload
+        ~SkinGpu() {
+            if (vbo) glDeleteBuffers(1, &vbo);
+            if (ibo) glDeleteBuffers(1, &ibo);
+        }
+    };
+    std::vector<float> skinRegs;
+    bool skinProgram() {
+        if (skinp.tried) return skinp.ok;
+        skinp.tried = true;
+        skinp.vs = glCreateShader(GL_VERTEX_SHADER);
+        glShaderBinary(1, &skinp.vs, GL_SHADER_BINARY_PICA_3DS, skin_shbin, (GLsizei)skin_shbin_size);
+        skinp.program = glCreateProgram();
+        glAttachShader(skinp.program, skinp.vs);
+        glLinkProgram(skinp.program);
+        GLint ok = 0;
+        glGetProgramiv(skinp.program, GL_LINK_STATUS, &ok);
+        if (!ok) {
+            std::printf("ThreeDS: skinning shader failed to link\n");
+            return false;
+        }
+        GLuint p = skinp.program;
+        skinp.uProj = glGetUniformLocation(p, "proj");
+        skinp.uTm0 = glGetUniformLocation(p, "tm0");
+        skinp.uTm1 = glGetUniformLocation(p, "tm1");
+        skinp.uTm2 = glGetUniformLocation(p, "tm2");
+        skinp.uSel = glGetUniformLocation(p, "sel");
+        skinp.uBones = glGetUniformLocation(p, "bones");
+        skinp.aPos = glGetAttribLocation(p, "inpos");
+        skinp.aNrm = glGetAttribLocation(p, "innrm");
+        skinp.aUv = glGetAttribLocation(p, "inuv");
+        skinp.aColor = glGetAttribLocation(p, "inclr");
+        skinp.aIdx = glGetAttribLocation(p, "inidx");
+        skinp.aWgt = glGetAttribLocation(p, "inwgt");
+        skinp.ok = skinp.aPos >= 0 && skinp.aIdx >= 0 && skinp.aWgt >= 0 && skinp.uBones >= 0;
+        return skinp.ok;
+    }
+    static bool skinMaterialOk(const Material* m) {
+        if (!m) return true;
+        if (m->wireframe) return false;
+        switch (m->type) {
+            case MaterialType::MeshBasic: {
+                const auto& b = static_cast<const MeshBasicMaterial&>(*m);
+                return !b.aoMap && !b.lightMap;
+            }
+            case MaterialType::MeshLambert:
+            case MaterialType::MeshPhong:
+            case MaterialType::MeshToon:
+            case MaterialType::MeshStandard:
+            case MaterialType::MeshPhysical: {
+                const auto& l = static_cast<const MeshLitMaterial&>(*m);
+                return !l.aoMap && !l.lightMap && !l.normalMap && !l.bumpMap;
+            }
+            default:
+                return false;
+        }
+    }
+    // The geometry's partitions (built / rebuilt when it changes), or null when this mesh must be
+    // skinned on the CPU.
+    SkinGpu* gpuSkin(SkinnedMesh& sm) {
+        if (!r->gpuSkinning || !sm.skeleton || !sm.geometry) return nullptr;
+        BufferGeometry& g = *sm.geometry;
+        if (!g.position || !g.skinIndex || !g.skinWeight) return nullptr;
+        for (float w : sm.morphTargetInfluences)
+            if (w != 0) return nullptr;
+        bool vcol = false;
+        if (!sm.materials.empty()) {
+            for (const auto& m : sm.materials) {
+                if (!skinMaterialOk(m.get())) return nullptr;
+                vcol |= m && m->vertexColors;
+            }
+        } else {
+            if (!sm.material || !skinMaterialOk(sm.material.get())) return nullptr;
+            vcol = sm.material->vertexColors;
+        }
+        if (!skinProgram()) return nullptr;
+        vcol = vcol && g.color;
+        auto gpu = std::static_pointer_cast<SkinGpu>(g.skinData_);
+        if (!gpu) {
+            gpu = std::make_shared<SkinGpu>();
+            g.skinData_ = gpu;
+        }
+        const int nb = (int)sm.skeleton->bones.size();
+        uint32_t nv = g.normal ? g.normal->version() : 0, uv = g.uv ? g.uv->version() : 0, cv = g.color ? g.color->version() : 0;
+        uint32_t iv = g.index ? g.index->version() : 0;
+        if (gpu->geometry != g.version || gpu->pos != g.position->version() || gpu->nrm != nv || gpu->uv != uv || gpu->col != cv ||
+            gpu->si != g.skinIndex->version() || gpu->sw != g.skinWeight->version() || gpu->idx != iv || gpu->color != vcol ||
+            gpu->bones != nb) {
+            gpu->ok = RenderUtils::buildSkinPartitions(g, vcol, nb, RenderUtils::kSkinBones, gpu->parts);
+            if (gpu->ok) {
+                if (!gpu->vbo) glGenBuffers(1, &gpu->vbo);
+                if (!gpu->ibo) glGenBuffers(1, &gpu->ibo);
+                bindArrayBuffer(gpu->vbo);
+                glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)gpu->parts.vertices.size(), gpu->parts.vertices.data(), GL_STATIC_DRAW);
+                bindElementBuffer(gpu->ibo);
+                glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(gpu->parts.index.size() * 2), gpu->parts.index.data(), GL_STATIC_DRAW);
+                std::vector<uint8_t>().swap(gpu->parts.vertices);
+                std::vector<uint16_t>().swap(gpu->parts.index);
+            }
+            gpu->geometry = g.version, gpu->pos = g.position->version(), gpu->nrm = nv, gpu->uv = uv, gpu->col = cv;
+            gpu->si = g.skinIndex->version(), gpu->sw = g.skinWeight->version(), gpu->idx = iv, gpu->color = vcol, gpu->bones = nb;
+        }
+        return gpu->ok ? gpu.get() : nullptr;
+    }
+    void updateSkeleton(Skeleton& sk) {
+        if (sk.renderFrame_ != frameId) {
+            sk.update();
+            sk.renderFrame_ = frameId;
+        }
+    }
+    // Skinning matrices bindMatrixInverse * boneMatrix * bindMatrix of the current pose (16 floats per bone),
+    // once per skeleton update; the bone matrices themselves while bindMatrix is the identity. Null when the
+    // skeleton has no matrices.
+    const float* gpuSkinMatrices(SkinnedMesh& sm) {
+        const Skeleton& sk = *sm.skeleton;
+        int nb = (int)sk.bones.size();
+        if ((int)sk.boneMatrices.size() < nb * 16) return nullptr;
+        static const Matrix4 identity;
+        if (std::memcmp(sm.bindMatrix.elements, identity.elements, 64) == 0 &&
+            std::memcmp(sm.bindMatrixInverse.elements, identity.elements, 64) == 0) {
+            sm.gpuSkin_.clear();
+            return sk.boneMatrices.data();
+        }
+        if (sm.gpuSkinFrame_ != sk.frame || (int)sm.gpuSkin_.size() != nb * 16) {
+            sm.gpuSkin_.resize((size_t)nb * 16);
+            Matrix4 bone, m;
+            for (int b = 0; b < nb; b++) {
+                bone.fromArray(sk.boneMatrices.data(), b * 16);
+                m.multiplyMatrices(sm.bindMatrixInverse, bone).multiply(sm.bindMatrix);
+                std::memcpy(&sm.gpuSkin_[(size_t)b * 16], m.elements, 64);
+            }
+            sm.gpuSkinFrame_ = sk.frame;
+        }
+        return sm.gpuSkin_.data();
+    }
+    // Mesh-space bounding sphere of a GPU-skinned mesh's pose (projectObject culling).
+    bool gpuSkinSphere(SkinnedMesh& sm, const SkinGpu& gpu, Sphere& out) {
+        const float* skin = gpuSkinMatrices(sm);
+        if (!skin) return false;
+        float s[4];
+        if (!RenderUtils::skinnedBoundingSphere(gpu.parts, skin, (int)sm.skeleton->bones.size(), s)) return false;
+        out.center.set(s[0], s[1], s[2]);
+        out.radius = s[3];
+        return true;
+    }
+    // Draws index positions [start, start + count) (count < 0: all; clipped to drawRange) with the
+    // skin shader. `pre` = the matrix in front of mesh.matrixWorld (the camera's view, or view *
+    // planar flattening); the material was set by the caller (setMaterial(..., skinp.program)).
+    void drawSkinnedGpu(SkinnedMesh& sm, SkinGpu& gpu, int start, int count, const Camera& cam, const Matrix4& pre, bool vcol) {
+        BufferGeometry& g = *sm.geometry;
+        float pm[16];
+        std::memcpy(pm, cam.projectionMatrix.elements, sizeof(pm));
+        gl3dsFixProjection(pm);
+        uniformRows(skinp.uProj, pm, 4);
+        float tm[3][16], sel[4];
+        unitTransforms(tm, sel);
+        uniformRows(skinp.uTm0, tm[0], 3);
+        uniformRows(skinp.uTm1, tm[1], 2);
+        uniformRows(skinp.uTm2, tm[2], 2);
+        if (skinp.uSel >= 0) glUniform4fv(skinp.uSel, 1, sel);
+        const float* skin = gpuSkinMatrices(sm);
+        if (!skin) return;
+        Matrix4 A;
+        A.multiplyMatrices(pre, sm.matrixWorld);
+        const float* a = A.elements;
+        const int stride = gpu.parts.stride;
+        bindArrayBuffer(gpu.vbo);
+        bindElementBuffer(gpu.ibo);
+        int total = g.index ? g.index->count : g.position->count;
+        int s = std::max(start, g.drawRange.start);
+        long e = std::min<long>(total, (long)g.drawRange.start + (long)g.drawRange.count);
+        if (count >= 0) e = std::min<long>(e, (long)start + count);
+        if ((int)skinRegs.size() < RenderUtils::kSkinBones * 12) skinRegs.resize((size_t)RenderUtils::kSkinBones * 12);
+        for (const RenderUtils::SkinPartition& p : gpu.parts.parts) {
+            int lo = std::max(s, p.indexBegin);
+            long hi = std::min<long>(e, p.indexEnd);
+            if (hi <= lo) continue;
+            // rows 0..2 of A * skin per partition bone (both affine: 36 multiplications)
+            float* d = skinRegs.data();
+            for (size_t k = 0; k < p.bones.size(); k++) {
+                const float* x = skin + (size_t)p.bones[k] * 16;
+                float* o = d + k * 12;
+                for (int r = 0; r < 3; r++, o += 4) {
+                    const float a0 = a[r], a1 = a[4 + r], a2 = a[8 + r];
+                    o[0] = a0 * x[0] + a1 * x[1] + a2 * x[2];
+                    o[1] = a0 * x[4] + a1 * x[5] + a2 * x[6];
+                    o[2] = a0 * x[8] + a1 * x[9] + a2 * x[10];
+                    o[3] = a0 * x[12] + a1 * x[13] + a2 * x[14] + a[12 + r];
+                }
+            }
+            glUniform4fv(skinp.uBones, (GLsizei)(p.bones.size() * 3), d);
+            const uint8_t* base = (const uint8_t*)nullptr + (size_t)p.vertexBegin * (size_t)stride;
+            glVertexAttribPointer((GLuint)skinp.aPos, 3, GL_FLOAT, GL_FALSE, stride, base);
+            glEnableVertexAttribArray((GLuint)skinp.aPos);
+            if (skinp.aNrm >= 0) {
+                glVertexAttribPointer((GLuint)skinp.aNrm, 3, GL_FLOAT, GL_FALSE, stride, base + 12);
+                glEnableVertexAttribArray((GLuint)skinp.aNrm);
+            }
+            if (skinp.aUv >= 0) {
+                glVertexAttribPointer((GLuint)skinp.aUv, 2, GL_FLOAT, GL_FALSE, stride, base + 24);
+                glEnableVertexAttribArray((GLuint)skinp.aUv);
+            }
+            glVertexAttribPointer((GLuint)skinp.aIdx, 4, GL_UNSIGNED_BYTE, GL_FALSE, stride, base + 32);
+            glEnableVertexAttribArray((GLuint)skinp.aIdx);
+            glVertexAttribPointer((GLuint)skinp.aWgt, 4, GL_UNSIGNED_BYTE, GL_FALSE, stride, base + 36);
+            glEnableVertexAttribArray((GLuint)skinp.aWgt);
+            if (skinp.aColor >= 0) {
+                if (vcol && gpu.parts.color) {
+                    glVertexAttribPointer((GLuint)skinp.aColor, 4, GL_FLOAT, GL_FALSE, stride, base + 40);
+                    glEnableVertexAttribArray((GLuint)skinp.aColor);
+                } else {
+                    glDisableVertexAttribArray((GLuint)skinp.aColor);
+                    glVertexAttrib4f((GLuint)skinp.aColor, 1, 1, 1, 1);
+                }
+            }
+            int first = p.firstIndex + (lo - p.indexBegin);
+            glDrawElements(GL_TRIANGLES, (GLsizei)(hi - lo), GL_UNSIGNED_SHORT, (const void*)((size_t)first * 2));
+            countDraw((int)(hi - lo), 0);
+        }
+    }
+
     // ---------------------------------------------------------------- one render item
     void drawItem(const RenderItem& it, Scene& sc, const Camera& cam) {
         Drawable* o = it.object;
@@ -3993,6 +4266,8 @@ struct Renderer::Impl {
             drawLines(static_cast<Line&>(*o), *m, cam);
         } else if (o->isMesh()) {
             Mesh& mesh = static_cast<Mesh&>(*o);
+            // an override material may need the CPU pose projectObject skipped (GPU skinning)
+            if (sc.overrideMaterial && o->isSkinnedMesh()) prepareSkinning(static_cast<SkinnedMesh&>(mesh));
             if (m->type == MaterialType::Shader || m->type == MaterialType::RawShader) {
                 drawShaderMesh(mesh, static_cast<ShaderMaterial&>(*m), it.start, it.count, cam);
             } else if (m->wireframe) {
@@ -4003,6 +4278,11 @@ struct Renderer::Impl {
                 drawMeshNormalColors(mesh, *m, it.start, it.count);
             } else if (wantsNormalMap(mesh, *m) && drawNormalMapped(mesh, *m, it.start, it.count, cam)) {
                 // drawn with the tangent-frame vertex shader
+            } else if (SkinGpu* gs = o->isSkinnedMesh() && !sc.overrideMaterial ? gpuSkin(static_cast<SkinnedMesh&>(mesh)) : nullptr) {
+                bool vcol = m->vertexColors && gs->parts.color;
+                setMaterial(*m, mesh.matrixWorld.determinant() < 0, vcol, false, nullptr, false, nullptr, skinp.program);
+                if (perObjectLights && lighting == 1) selectLights(mesh);
+                drawSkinnedGpu(static_cast<SkinnedMesh&>(mesh), *gs, it.start, it.count, cam, cam.matrixWorldInverse, vcol);
             } else {
                 bool vcol = m->vertexColors && mesh.geometry->color;
                 setMaterial(*m, mesh.matrixWorld.determinant() < 0, vcol, false, nullptr);

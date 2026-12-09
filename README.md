@@ -245,7 +245,7 @@ vẽ lần đầu. Khi hết chỗ, texture `.t3x` không được vẽ ở fram
 
 **Đối tượng**: `Mesh` (đa vật liệu theo group), `InstancedMesh` (static batch + matrix palette, xem
 [InstancedMesh](#instancedmesh-gộp-lệnh-vẽ); `setMatrixAt`, `setColorAt`, `resize`, `batching`), `SkinnedMesh` + `Skeleton`
-+ `Bone` (skinning trên CPU), `Points`, `Line` / `LineSegments` / `LineLoop` (mở rộng thành quad
++ `Bone` (skinning bằng vertex shader của PICA, hoặc trên CPU — xem "Skinning"), `Points`, `Line` / `LineSegments` / `LineLoop` (mở rộng thành quad
 trên CPU vì PICA không có điểm / đường), `Sprite`, `Group`.
 
 **Camera**: `PerspectiveCamera` (`fov`, `aspect`, `zoom`, `focus`, `setViewOffset`, `setFocalLength`),
@@ -428,10 +428,13 @@ Biến đổi lại một khối 24 đỉnh trên CPU tốn ~12 µs (đọc / gh
   trên CPU mỗi frame (tốn CPU với hàng nghìn phần tử).
 - **Texture**: lũy thừa 2 từ 8 tới 1024 (ảnh khác được co giãn), không có anisotropic filtering.
   Render target: lũy thừa 2, không MSAA.
-- **Skinning và morph trên CPU** (4 ảnh hưởng mỗi đỉnh, pha trộn ma trận, pháp tuyến cũng được skin):
-  PICA chỉ có 96 thanh ghi uniform float — đủ cho ~25 xương dạng 3×4 nhưng vertex shader skinning
-  còn phải tự tính quaternion pháp tuyến cho fragment lighting; skinning CPU giữ được pipeline cố
-  định, số xương tùy ý, và chỉ chạy cho vật nhìn thấy (một lần mỗi frame kể cả khi vẽ 3D hai mắt).
+- **Skinning**: mặc định trên GPU (`renderer.gpuSkinning = true`, shader `skin.v.pica`): mỗi lệnh vẽ nạp tối đa
+  26 ma trận xương 3×4 (96 thanh ghi uniform của PICA), mỗi đỉnh pha trộn 4 ma trận (trọng số lượng tử 1/255);
+  skeleton lớn hơn được chia thành các phần ≤ 26 xương theo thứ tự tam giác (`RenderUtils::buildSkinPartitions`,
+  một VBO / IBO cho mỗi geometry), culling theo hình cầu của từng xương. Vẫn chạy trên **CPU** khi mesh có morph
+  target đang dùng, normal map / bump map, `lightMap` / `aoMap` (uv1), material ShaderMaterial / wireframe /
+  MeshNormalMaterial, khi vẽ shadow map, và khi bóng phẳng của đèn point / spot cần đỉnh trên CPU (bóng phẳng
+  của đèn hướng thì vẽ bằng shader). Đo trong Citra (Pia, 50 con cáo Fox.glb 1728 đỉnh): CPU 4,6 fps → GPU 19,9 fps.
 - **Fragment shader GLSL bị giới hạn bởi phần cứng**: được dịch thành tối đa 6 tầng combiner (TEV),
   không có phép toán tùy ý theo pixel (tọa độ texture phải là varying, không vòng lặp phụ thuộc
   pixel...); vertex shader tối đa 512 lệnh PICA. Shader vượt giới hạn báo lỗi rõ ràng lúc build.
@@ -447,7 +450,7 @@ Mỗi thư mục trong `examples/` build ra một `.3dsx`; ảnh chụp từ Cit
 | `hello_cube` | "hello cube" của three.js mở rộng: các hình học, Basic / Lambert / Phong / Standard, ambient + hemisphere + directional + point + spot, fog tuyến tính; màn dưới: camera trực giao. | `screenshots/hello_cube.png` |
 | `textures` | PNG (lặp + cuộn uv), t3x ETC1 + mipmap, t3x RGB565, DataTexture, mặt trong suốt chồng nhau (sắp xếp), cây sprite alphaTest, sprite additive, nhãn CanvasTexture; màn dưới HUD CanvasTexture. | `screenshots/textures.png` |
 | `render_target` | Cảnh phụ vẽ vào RenderTarget 256×128 rồi dùng làm texture cho màn hình / khối lập phương; màn dưới hiển thị nguyên render target (kiểm tra hướng). | `screenshots/render_target.png` |
-| `gltf_skinning` | Fox.glb (Khronos, 24 khớp, 3 clip Survey / Walk / Run, cross-fade bằng A hoặc tự động) và tentacle.glb (“Sway”); màn dưới: trọng số clip, thời gian. | `screenshots/gltf_skinning.png` |
+| `gltf_skinning` | Fox.glb (Khronos, 24 khớp, 3 clip Survey / Walk / Run, cross-fade bằng A hoặc tự động) và tentacle.glb (“Sway”); màn dưới: trọng số clip, thời gian; Y = GPU / CPU skinning (log frame 300 = GPU, 600 = CPU). | `screenshots/gltf_skinning.png` |
 | `picking` | Raycaster + màn cảm ứng: chạm màn dưới để chọn vật (phát sáng, nhãn, mũi tên theo pháp tuyến); không chạm thì có "ngón tay demo". | `screenshots/picking.png` |
 | `stereo` | StereoCamera + thanh trượt 3D: vật trước mặt phẳng hội tụ nổi ra, vật sau lùi vào. | `screenshots/stereo.png` (Citra side-by-side) |
 | `instancing_points` | 900 hộp InstancedMesh tĩnh (static batch, một lệnh vẽ) + 24 cầu động (matrix palette, 2 lệnh vẽ), 2000 điểm thiên hà màu theo đỉnh, trục LineSegments, quỹ đạo LineLoop, wireframe. | `screenshots/instancing_points.png` |
@@ -500,8 +503,10 @@ bên thứ ba), `assets/models` (xem `assets/models/CREDITS.md`: Fox — CC0 / C
 - Hình học tĩnh nằm trong VBO (tải lại theo `version`), index 32 bit được đổi sang 16 bit một lần.
 - Bảng tra đèn (falloff, nón spot, toon) chỉ tính lại khi tham số đổi; Opengl3DS bỏ qua bảng giống
   hệt bằng một phép so sánh.
-- Skinning: mỗi xương một ma trận 3×4 tính sẵn mỗi frame, mỗi đỉnh pha trộn tối đa 4 ma trận (bỏ
-  qua trọng số 0), chỉ cho SkinnedMesh nhìn thấy, một lần mỗi frame.
+- Skinning GPU: ma trận skin của mỗi xương tính một lần mỗi frame (không tính khi bindMatrix là đơn vị), mỗi
+  lệnh vẽ chỉ nhân view × world với chúng (affine, 36 phép nhân mỗi xương). Skinning CPU: mỗi xương một ma
+  trận 3×4 tính sẵn mỗi frame, mỗi đỉnh pha trộn tối đa 4 ma trận (bỏ qua trọng số 0), chỉ cho SkinnedMesh
+  nhìn thấy, một lần mỗi frame.
 - `RendererParameters::vertexRingSize`: tăng nếu vẽ nhiều điểm / đường / mesh skin (dữ liệu CPU đi
   qua ring của Opengl3DS mỗi frame).
 - v2: buffer normal map (quaternion khung tiếp tuyến) dựng một lần cho mỗi phiên bản geometry; morph
@@ -517,7 +522,7 @@ bên thứ ba), `assets/models` (xem `assets/models/CREDITS.md`: Fox — CC0 / C
   mềm (PICA có ô "penumbra" trong shadow texture), nhiều shadow map (nhiều lượt vẽ).
 - Normal map cho SkinnedMesh (skin cả tangent), phản xạ theo pixel trong giới hạn của PICA.
 - Color management (sRGB ↔ linear) — đường cong mã hóa sRGB không xấp xỉ tốt bằng 2 tầng combiner.
-- Skinning bằng vertex shader cho mô hình ít xương (tùy chọn).
+- GPU skinning cho mesh có normal map (skin cả khung tiếp tuyến) và morph target.
 - InstancedMesh: biến thể palette không có màu instance (3 thanh ghi → 25 instance mỗi lệnh vẽ), gộp
   cả lượt vẽ shadow map, giảm chi phí cố định của một lệnh vẽ trong Opengl3DS / citro3d (~57 µs).
 - Kiểm tra và đo trên máy 3DS thật.

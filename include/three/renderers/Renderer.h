@@ -42,6 +42,8 @@ public:
     bool autoClearDepth = true;
     bool autoClearStencil = true;
     bool sortObjects = true;
+    // GPU skinning (the `skin` vertex shader) for SkinnedMeshes with plain built-in materials; false = always on the CPU.
+    bool gpuSkinning = true;
     // Light intensity units. 1/PI = three.js r155+ (physically based units: a directional light
     // of intensity PI gives the full material color); 1 = the legacy (pre-r155) look.
     float lightIntensityScale = 0.31830988618f;

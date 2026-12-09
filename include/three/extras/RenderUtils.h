@@ -89,5 +89,39 @@ void writeInstanceIndices(const uint16_t* tri, int count, uint16_t base, bool fl
 // Matrix palette registers of an instance (lit_inst shader): rows 0..2 of m, then (r, g, b, 1).
 void paletteRegisters(const float* m, const float* color, float out[16]);
 
+// ---- GPU skinning (the renderer's `skin` vertex shader: kSkinBones bone matrices per draw)
+constexpr int kSkinBones = 26;
+// A SkinnedMesh geometry split into partitions of at most `maxBones` distinct bones, the
+// triangles kept in their original order: partition p holds the index positions
+// [indexBegin, indexEnd) of the geometry (so any group / draw range is the intersection with
+// each partition's range). Interleaved vertices, `stride` bytes: position (3 floats), normal
+// (3 floats, (0, 0, 1) when missing), uv (2 floats, 0 when missing), skin indices (4 unsigned
+// bytes = 3 * index into the partition's `bones`), weights (4 unsigned bytes summing to 255,
+// 0 for unused influences) [, color (4 floats, alpha 1 for RGB colors)]. Indices are local to
+// the partition's vertices (vertexBegin = first vertex of the partition in `vertices`).
+struct SkinPartition {
+    int indexBegin = 0, indexEnd = 0;   // positions in the geometry's index (or vertex) order
+    int vertexBegin = 0, vertexCount = 0;
+    int firstIndex = 0;                 // into SkinPartitions::index
+    std::vector<uint16_t> bones;        // skeleton bone of each local bone
+};
+struct SkinPartitions {
+    std::vector<uint8_t> vertices;
+    std::vector<uint16_t> index;
+    std::vector<SkinPartition> parts;
+    // Per skeleton bone: bounding sphere (x, y, z, radius) of the bind-pose vertices it
+    // influences (geometry space); radius < 0 = influences nothing.
+    std::vector<float> boneSpheres;
+    int stride = 0;
+    bool color = false;
+};
+// Needs position, skinIndex and skinWeight (normal / uv / color optional; triangles only).
+// False when attributes are missing or a bone index is >= boneCount.
+bool buildSkinPartitions(const BufferGeometry& g, bool withColor, int boneCount, int maxBones, SkinPartitions& out);
+// Mesh-space bounding sphere of the skinned pose: each bone's sphere moved by its skinning
+// matrix (`skin` = 16 floats per bone, column-major) and scaled by its largest axis, merged.
+// False when no bone influences anything.
+bool skinnedBoundingSphere(const SkinPartitions& p, const float* skin, int boneCount, float out[4]);
+
 }  // namespace RenderUtils
 }  // namespace three

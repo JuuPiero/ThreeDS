@@ -341,5 +341,185 @@ void paletteRegisters(const float* e, const float* ic, float d[16]) {
     d[12] = ic[0]; d[13] = ic[1]; d[14] = ic[2]; d[15] = 1;
 }
 
+bool buildSkinPartitions(const BufferGeometry& g, bool withColor, int boneCount, int maxBones, SkinPartitions& out) {
+    out = SkinPartitions();
+    const BufferAttribute* pos = g.position;
+    const BufferAttribute* si = g.skinIndex;
+    const BufferAttribute* sw = g.skinWeight;
+    if (!pos || !si || !sw || boneCount <= 0 || maxBones < 12) return false;
+    const int n = pos->count;
+    if (si->count < n || sw->count < n) return false;
+    const BufferAttribute* nrm = g.normal;
+    const BufferAttribute* uv = g.uv;
+    const BufferAttribute* col = withColor ? g.color : nullptr;
+    const BufferAttribute* idx = g.index.get();
+    const int total = idx ? idx->count : n;
+    const int nInf = std::min(4, std::min(si->itemSize, sw->itemSize));
+    // per vertex: bones (-1 = unused) and quantized weights (sum 255)
+    std::vector<int16_t> vb((size_t)n * 4, -1);
+    std::vector<uint8_t> vw((size_t)n * 4, 0);
+    out.boneSpheres.assign((size_t)boneCount * 4, 0);
+    std::vector<float> bmin((size_t)boneCount * 3, 1e30f), bmax((size_t)boneCount * 3, -1e30f);
+    for (int v = 0; v < n; v++) {
+        float w[4] = {0, 0, 0, 0};
+        int b[4] = {0, 0, 0, 0};
+        float sum = 0;
+        for (int k = 0; k < nInf; k++) {
+            w[k] = sw->getComponent(v, k);
+            b[k] = (int)std::lround(si->getComponent(v, k));
+            if (!(w[k] > 0)) w[k] = 0;
+            if (w[k] > 0 && (b[k] < 0 || b[k] >= boneCount)) return false;
+            sum += w[k];
+        }
+        if (sum <= 0) continue;  // no influence: three.js collapses the vertex to the origin (weights 0)
+        int q[4], qs = 0, big = 0;
+        for (int k = 0; k < 4; k++) {
+            q[k] = (int)std::lround(w[k] * 255.0f);
+            qs += q[k];
+            if (w[k] > w[big]) big = k;
+        }
+        // three.js does not renormalize: keep the sum the shader sees at round(sum * 255)
+        q[big] += (int)std::lround(sum * 255.0f) - qs;
+        if (q[big] < 0) q[big] = 0;
+        if (q[big] > 255) q[big] = 255;
+        float x = pos->getX(v), y = pos->getY(v), z = pos->getZ(v);
+        for (int k = 0; k < 4; k++) {
+            if (q[k] <= 0) continue;
+            vb[(size_t)v * 4 + k] = (int16_t)b[k];
+            vw[(size_t)v * 4 + k] = (uint8_t)q[k];
+            float* mn = &bmin[(size_t)b[k] * 3];
+            float* mx = &bmax[(size_t)b[k] * 3];
+            mn[0] = std::min(mn[0], x), mn[1] = std::min(mn[1], y), mn[2] = std::min(mn[2], z);
+            mx[0] = std::max(mx[0], x), mx[1] = std::max(mx[1], y), mx[2] = std::max(mx[2], z);
+        }
+    }
+    for (int b = 0; b < boneCount; b++) {
+        const float* mn = &bmin[(size_t)b * 3];
+        const float* mx = &bmax[(size_t)b * 3];
+        float* s = &out.boneSpheres[(size_t)b * 4];
+        if (mn[0] > mx[0]) {
+            s[3] = -1;
+            continue;
+        }
+        s[0] = (mn[0] + mx[0]) * 0.5f, s[1] = (mn[1] + mx[1]) * 0.5f, s[2] = (mn[2] + mx[2]) * 0.5f;
+        float dx = mx[0] - mn[0], dy = mx[1] - mn[1], dz = mx[2] - mn[2];
+        s[3] = 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz);
+    }
+    out.color = col != nullptr;
+    out.stride = 40 + (out.color ? 16 : 0);
+    auto vertexAt = [&](int k) { return idx ? (int)std::lround(idx->getX(k)) : k; };
+    // greedy partitions in triangle order
+    std::vector<int> owner((size_t)n, -1), local((size_t)n, 0);
+    std::vector<int> boneSlot((size_t)boneCount, -1);  // local bone of the open partition
+    std::vector<int> stamp((size_t)boneCount, -1);
+    SkinPartition cur;
+    int partId = 0;
+    auto open = [&](int at) {
+        cur = SkinPartition();
+        cur.indexBegin = cur.indexEnd = at;
+        cur.vertexBegin = (int)(out.vertices.size() / (size_t)out.stride);
+        cur.firstIndex = (int)out.index.size();
+    };
+    auto close = [&]() {
+        if (cur.indexEnd > cur.indexBegin) out.parts.push_back(cur);
+        for (uint16_t b : cur.bones) boneSlot[b] = -1;
+        partId++;
+    };
+    auto writeVertex = [&](int v) {
+        size_t o = out.vertices.size();
+        out.vertices.resize(o + (size_t)out.stride);
+        uint8_t* d = &out.vertices[o];
+        float f[8] = {pos->getX(v), pos->getY(v), pos->getZ(v), 0, 0, 1, 0, 0};
+        if (nrm && v < nrm->count) f[3] = nrm->getX(v), f[4] = nrm->getY(v), f[5] = nrm->getZ(v);
+        if (uv && v < uv->count) f[6] = uv->getX(v), f[7] = uv->getY(v);
+        std::memcpy(d, f, sizeof f);
+        for (int k = 0; k < 4; k++) {
+            int b = vb[(size_t)v * 4 + k];
+            d[32 + k] = b < 0 ? 0 : (uint8_t)(3 * boneSlot[(size_t)b]);
+            d[36 + k] = vw[(size_t)v * 4 + k];
+        }
+        if (out.color) {
+            float c[4] = {1, 1, 1, 1};
+            if (v < col->count) {
+                c[0] = col->getX(v), c[1] = col->getY(v), c[2] = col->getZ(v);
+                if (col->itemSize >= 4) c[3] = col->getW(v);
+            }
+            std::memcpy(d + 40, c, sizeof c);
+        }
+    };
+    open(0);
+    const int tris = total - total % 3;
+    for (int t = 0; t < tris; t += 3) {
+        int tv[3] = {vertexAt(t), vertexAt(t + 1), vertexAt(t + 2)};
+        bool bad = false;
+        for (int c = 0; c < 3; c++) bad |= tv[c] < 0 || tv[c] >= n;
+        if (bad) return false;
+        // bones of the triangle not yet in the partition, new vertices
+        int newBones = 0, newVerts = 0;
+        for (int c = 0; c < 3; c++) {
+            int v = tv[c];
+            if (owner[(size_t)v] != partId) newVerts++;
+            for (int k = 0; k < 4; k++) {
+                int b = vb[(size_t)v * 4 + k];
+                if (b < 0 || boneSlot[(size_t)b] >= 0 || stamp[(size_t)b] == t) continue;
+                stamp[(size_t)b] = t;
+                newBones++;
+            }
+        }
+        if ((int)cur.bones.size() + newBones > maxBones || cur.vertexCount + newVerts > 65535) {
+            close();
+            open(t);
+            for (int c = 0; c < 3; c++)
+                for (int k = 0; k < 4; k++) {
+                    int b = vb[(size_t)tv[c] * 4 + k];
+                    if (b >= 0) stamp[(size_t)b] = -1;
+                }
+            t -= 3;  // again in the new partition
+            continue;
+        }
+        for (int c = 0; c < 3; c++)
+            for (int k = 0; k < 4; k++) {
+                int b = vb[(size_t)tv[c] * 4 + k];
+                if (b < 0 || boneSlot[(size_t)b] >= 0) continue;
+                boneSlot[(size_t)b] = (int)cur.bones.size();
+                cur.bones.push_back((uint16_t)b);
+            }
+        for (int c = 0; c < 3; c++) {
+            int v = tv[c];
+            if (owner[(size_t)v] != partId) {
+                owner[(size_t)v] = partId;
+                local[(size_t)v] = cur.vertexCount++;
+                writeVertex(v);
+            }
+            out.index.push_back((uint16_t)local[(size_t)v]);
+        }
+        cur.indexEnd = t + 3;
+    }
+    close();
+    return !out.parts.empty();
+}
+
+bool skinnedBoundingSphere(const SkinPartitions& p, const float* skin, int boneCount, float out[4]) {
+    float mn[3] = {1e30f, 1e30f, 1e30f}, mx[3] = {-1e30f, -1e30f, -1e30f};
+    int nb = std::min(boneCount, (int)(p.boneSpheres.size() / 4));
+    for (int b = 0; b < nb; b++) {
+        const float* s = &p.boneSpheres[(size_t)b * 4];
+        if (s[3] < 0) continue;
+        const float* e = skin + (size_t)b * 16;
+        float c[3];
+        for (int i = 0; i < 3; i++) c[i] = e[i] * s[0] + e[4 + i] * s[1] + e[8 + i] * s[2] + e[12 + i];
+        float sx = e[0] * e[0] + e[1] * e[1] + e[2] * e[2];
+        float sy = e[4] * e[4] + e[5] * e[5] + e[6] * e[6];
+        float sz = e[8] * e[8] + e[9] * e[9] + e[10] * e[10];
+        float r = s[3] * std::sqrt(std::max(sx, std::max(sy, sz)));
+        for (int i = 0; i < 3; i++) mn[i] = std::min(mn[i], c[i] - r), mx[i] = std::max(mx[i], c[i] + r);
+    }
+    if (mn[0] > mx[0]) return false;
+    out[0] = (mn[0] + mx[0]) * 0.5f, out[1] = (mn[1] + mx[1]) * 0.5f, out[2] = (mn[2] + mx[2]) * 0.5f;
+    float dx = mx[0] - mn[0], dy = mx[1] - mn[1], dz = mx[2] - mn[2];
+    out[3] = 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz);
+    return true;
+}
+
 }  // namespace RenderUtils
 }  // namespace three

@@ -94,6 +94,18 @@ third_party/                    stb_image.h, font8x8_basic.h
   material ambient / diffuse / litScale (1, 2, 4 from ambient + light registers in `setupLights`), stage 0
   scale = litScale. This is what makes a white InstancedMesh + instance colors match Meshes with colored
   materials (<= 3/255). Toon and baked (lines / points) colors keep the old path.
+- **GPU skinning** (Renderer "GPU skinning" section, `renderer.gpuSkinning`, default on): SkinnedMeshes whose
+  materials are all plain built-ins (no morph weights, normal / bump map, lightMap / aoMap, wireframe, shaders)
+  skip CPU skinning in projectObject. `skin.v.pica`: `bones[78]` = 26 eye-space 3x4 matrices
+  (view-or-pre * matrixWorld * skin_b, affine product per draw), inidx = 3 * local bone (ubyte), inwgt = weight *
+  255 (ubyte, sum 255); same outputs as lit_inst. Geometries are split into partitions of <= 26 bones in triangle
+  order (RenderUtils::buildSkinPartitions, host-tested against updateSkinning; cache = BufferGeometry::skinData_),
+  so any group / draw range = intersection with each partition's index range. skin_b = bindMatrixInverse *
+  boneMatrix * bindMatrix is cached on the mesh per skeleton frame (`gpuSkin_`; boneMatrices directly when the
+  bind matrix is the identity). Culling: per-bone bind-pose spheres moved by skin_b. Code that needs CPU
+  positions of a SkinnedMesh must call `prepareSkinning` itself (shadow-map casters, point / spot planar
+  shadows and override materials do); directional planar shadows draw GPU casters with the skin shader and
+  pre = view * S / S[15] (affine).
 - **Skinning on the CPU** (`SkinnedMesh::updateSkinning`): per bone a 3x4 M = bindMatrixInverse * boneMatrix
   * bindMatrix, per vertex a weighted sum of up to 4 (zero weights skipped), positions + normals,
   bounds tracked. Called from projectObject for visible meshes when `skeleton->frame` changed;

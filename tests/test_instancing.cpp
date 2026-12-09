@@ -172,3 +172,117 @@ TEST(instanced_slot_indices_and_palette) {
     CHECK_NEAR(r[13], 0.5f, 1e-6);
     CHECK_NEAR(r[15], 1, 1e-6);
 }
+
+// GPU skinning partitions (the `skin` shader's input): a 40-bone strip split into partitions of
+// <= kSkinBones bones; decoding every index position the way the shader does (rows of bone
+// matrices, weights / 255) must give SkinnedMesh's CPU-skinned vertex, and the bone spheres moved
+// by the pose must contain every skinned vertex.
+TEST(gpu_skinning_partitions_match_cpu_skinning) {
+    const int nb = 40, rings = 41, around = 6;
+    std::vector<Ptr<Bone>> bones;
+    auto root = Object3D::create();
+    for (int b = 0; b < nb; b++) {
+        auto bone = Bone::create();
+        bone->position.set(0, b == 0 ? 0.0f : 1.0f, 0);
+        if (b == 0) root->add(bone);
+        else bones.back()->add(bone);
+        bones.push_back(bone);
+    }
+    std::vector<float> pos, nrm, uv, w;
+    std::vector<uint16_t> si, idx;
+    for (int r = 0; r < rings; r++)
+        for (int a = 0; a < around; a++) {
+            float t = 6.2831853f * a / around;
+            pos.insert(pos.end(), {0.5f * std::cos(t), (float)r, 0.5f * std::sin(t)});
+            nrm.insert(nrm.end(), {std::cos(t), 0, std::sin(t)});
+            uv.insert(uv.end(), {(float)a / around, (float)r / rings});
+            int b0 = std::min(r, nb - 1), b1 = std::max(0, r - 1), b2 = std::min(nb - 1, r + 1), b3 = (r * 7 + a) % nb;
+            si.insert(si.end(), {(uint16_t)b0, (uint16_t)b1, (uint16_t)b2, (uint16_t)b3});
+            float w3 = a == 0 ? 0.1f : 0.0f;  // a far bone on one column: partitions must take it too
+            w.insert(w.end(), {0.6f - w3, 0.25f, 0.15f, w3});
+        }
+    for (int r = 0; r + 1 < rings; r++)
+        for (int a = 0; a < around; a++) {
+            uint16_t i0 = (uint16_t)(r * around + a), i1 = (uint16_t)(r * around + (a + 1) % around);
+            uint16_t i2 = (uint16_t)(i0 + around), i3 = (uint16_t)(i1 + around);
+            idx.insert(idx.end(), {i0, i2, i1, i1, i2, i3});
+        }
+    auto g = BufferGeometry::create();
+    g->setAttribute("position", std::make_shared<Float32BufferAttribute>(pos, 3));
+    g->setAttribute("normal", std::make_shared<Float32BufferAttribute>(nrm, 3));
+    g->setAttribute("uv", std::make_shared<Float32BufferAttribute>(uv, 2));
+    g->setAttribute("skinIndex", std::make_shared<Uint16BufferAttribute>(si, 4));
+    g->setAttribute("skinWeight", std::make_shared<Float32BufferAttribute>(w, 4));
+    g->setIndex(std::make_shared<Uint16BufferAttribute>(idx, 1));
+    auto sm = SkinnedMesh::create(g, MeshBasicMaterial::create());
+    root->add(sm);
+    root->updateMatrixWorld(true);
+    sm->bind(Skeleton::create(bones));
+    // a pose: every bone bent and twisted
+    for (int b = 0; b < nb; b++) bones[(size_t)b]->rotation.set(0.05f * b, 0.1f, -0.03f * (b % 5));
+    root->updateMatrixWorld(true);
+    sm->skeleton->update();
+    sm->updateSkinning();
+
+    RenderUtils::SkinPartitions P;
+    CHECK(RenderUtils::buildSkinPartitions(*g, false, nb, RenderUtils::kSkinBones, P));
+    CHECK(P.parts.size() >= 2);
+    CHECK_EQ(P.stride, 40);
+    // skinning matrices (bindMatrixInverse * boneMatrix * bindMatrix) per bone
+    std::vector<float> skin((size_t)nb * 16);
+    for (int b = 0; b < nb; b++) {
+        Matrix4 bone, m;
+        bone.fromArray(sm->skeleton->boneMatrices.data(), b * 16);
+        m.multiplyMatrices(sm->bindMatrixInverse, bone).multiply(sm->bindMatrix);
+        std::memcpy(&skin[(size_t)b * 16], m.elements, 64);
+    }
+    int covered = 0;
+    float maxErr = 0, maxNrmErr = 0;
+    for (const auto& p : P.parts) {
+        CHECK(p.bones.size() <= (size_t)RenderUtils::kSkinBones);
+        CHECK_EQ(p.indexBegin, covered);
+        covered = p.indexEnd;
+        for (int k = p.indexBegin; k < p.indexEnd; k++) {
+            int lv = P.index[(size_t)(p.firstIndex + k - p.indexBegin)];
+            CHECK(lv < p.vertexCount);
+            const uint8_t* d = &P.vertices[(size_t)(p.vertexBegin + lv) * (size_t)P.stride];
+            float f[8];
+            std::memcpy(f, d, sizeof f);
+            float o[3] = {0, 0, 0}, on[3] = {0, 0, 0}, ws = 0;
+            for (int i = 0; i < 4; i++) {
+                CHECK(d[32 + i] % 3 == 0 && d[32 + i] / 3 < (int)p.bones.size());
+                const float* e = &skin[(size_t)p.bones[(size_t)(d[32 + i] / 3)] * 16];
+                float wt = d[36 + i] / 255.0f;
+                ws += d[36 + i];
+                for (int c = 0; c < 3; c++) {
+                    o[c] += wt * (e[c] * f[0] + e[4 + c] * f[1] + e[8 + c] * f[2] + e[12 + c]);
+                    on[c] += wt * (e[c] * f[3] + e[4 + c] * f[4] + e[8 + c] * f[5]);
+                }
+            }
+            CHECK_EQ((int)ws, 255);
+            int v = idx[(size_t)k];
+            const float* ref = &sm->skinnedPositions[(size_t)v * 3];
+            const float* rn = &sm->skinnedNormals[(size_t)v * 3];
+            float rl = std::sqrt(rn[0] * rn[0] + rn[1] * rn[1] + rn[2] * rn[2]), ol = std::sqrt(on[0] * on[0] + on[1] * on[1] + on[2] * on[2]);
+            for (int c = 0; c < 3; c++) {
+                maxErr = std::max(maxErr, std::fabs(o[c] - ref[c]));
+                maxNrmErr = std::max(maxNrmErr, std::fabs(on[c] / ol - rn[c] / rl));
+            }
+            CHECK_NEAR(f[6], uv[(size_t)v * 2], 1e-6);
+        }
+    }
+    CHECK_EQ(covered, (int)idx.size());
+    // weights quantized to 1/255: positions up to ~40 units from the origin
+    CHECK(maxErr < 0.1f);
+    CHECK(maxNrmErr < 0.01f);
+    float s[4];
+    CHECK(RenderUtils::skinnedBoundingSphere(P, skin.data(), nb, s));
+    int outside = 0;
+    for (int v = 0; v < (int)pos.size() / 3; v++) {
+        const float* q = &sm->skinnedPositions[(size_t)v * 3];
+        float dx = q[0] - s[0], dy = q[1] - s[1], dz = q[2] - s[2];
+        if (std::sqrt(dx * dx + dy * dy + dz * dz) > s[3] + 1e-3f) outside++;
+    }
+    CHECK_EQ(outside, 0);
+    std::printf("  gpu skin: %d partitions, max position error %.4f, normal %.4f, sphere r %.2f\n", (int)P.parts.size(), maxErr, maxNrmErr, s[3]);
+}

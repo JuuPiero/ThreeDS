@@ -200,7 +200,11 @@ public:
 
     std::vector<float> skinnedPositions; // xyz per vertex (object space)
     std::vector<float> skinnedNormals;
+    // renderer-managed (GPU skinning): bindMatrixInverse * boneMatrix * bindMatrix per bone (16 floats,
+    // column-major) for skeleton frame gpuSkinFrame_ (empty while bindMatrix is the identity: boneMatrices is used)
+    std::vector<float> gpuSkin_;
     uint32_t skinnedFrame = 0xFFFFFFFFu;
+    uint32_t gpuSkinFrame_ = 0xFFFFFFFFu;
     Box3 skinnedBounds;                  // bounds of the last skinned positions
     // Opt in when source attributes are immutable or edits mark needsUpdate, and morph buffers
     // are managed by applyMorphTargets(). The renderer can then reuse skinning across frames.
