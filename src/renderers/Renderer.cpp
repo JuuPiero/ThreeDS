@@ -589,6 +589,8 @@ struct Renderer::Impl {
         tevValid = false;
     }
     void applyTev(const TevProg& p) {
+        // consecutive draws of one material build the same program: one compare of the used stages
+        if (tevValid && p.count == tevCount && std::memcmp(p.st, tev.st, sizeof(Stage) * (size_t)p.count) == 0) return;
         if (!tevValid || p.count != tevCount) {
             glCombinerStages3DS(p.count);
             tevCount = p.count;
@@ -608,7 +610,8 @@ struct Renderer::Impl {
             glCombinerBufferWrite3DS(i, GL_RGB, (GLboolean)s.bufRgb);
             glCombinerBufferWrite3DS(i, GL_ALPHA, (GLboolean)s.bufA);
         }
-        std::memcpy(&tev, &p, sizeof(TevProg));
+        tev.count = p.count;  // stages past count are never compared (i < tev.count)
+        std::memcpy(tev.st, p.st, sizeof(Stage) * (size_t)p.count);
         tevValid = true;
     }
 
@@ -2586,7 +2589,7 @@ struct Renderer::Impl {
             c[2] = v.z * 0.5f + 0.5f;
             c[3] = m.opacity;
         }
-        setMaterial(m, mesh.matrixWorld.determinant() < 0, true, true, nullptr);
+        setMaterial(m, det3(mesh.matrixWorld.elements) < 0, true, true, nullptr);
         loadModelView(mesh.modelViewMatrix);
         GLenum t = bindAttribute(g.position);
         glVertexPointer(g.position->itemSize, t, 0, nullptr);
@@ -2689,6 +2692,7 @@ struct Renderer::Impl {
             sel[1] = 1;
         }
     }
+    // determinant of the upper 3x3 (= the 4x4 determinant of an affine matrix: world matrices; its sign = mirrored)
     static float det3(const float* e) {
         return e[0] * (e[5] * e[10] - e[9] * e[6]) - e[4] * (e[1] * e[10] - e[9] * e[2]) + e[8] * (e[1] * e[6] - e[5] * e[2]);
     }
@@ -3048,7 +3052,7 @@ struct Renderer::Impl {
             updateInstances(im, m, *c);
             c->frame = frameId;
         }
-        bool mirror = im.matrixWorld.determinant() < 0;
+        bool mirror = det3(im.matrixWorld.elements) < 0;
         // static chunks
         if (c->staticCount > 0) {
             setMaterial(m, mirror, c->hasColor, false, nullptr);
@@ -3362,7 +3366,7 @@ struct Renderer::Impl {
         setPolygonOffset(m.polygonOffset, m.polygonOffsetFactor, m.polygonOffsetUnits);
         setStencil(m);
         setCull(m.side == DoubleSide ? 0 : (m.side == FrontSide ? 1 : 2));
-        setFrontFaceCW(mesh.matrixWorld.determinant() < 0);
+        setFrontFaceCW(det3(mesh.matrixWorld.elements) < 0);
         setFog(fogActive && m.fog);
         bool curve = m.colorCurve.size() == 256;
         setLighting(m.lights || curve);
@@ -3666,7 +3670,7 @@ struct Renderer::Impl {
             return;
         }
         mv.multiplyMatrices(lc.matrixWorldInverse, mesh.matrixWorld);
-        setFrontFaceCW(mesh.matrixWorld.determinant() < 0);
+        setFrontFaceCW(det3(mesh.matrixWorld.elements) < 0);
         loadModelView(mv);
         drawGeometry(*mesh.geometry, 0, -1, sp, nullptr, false, 0);
     }
@@ -4086,7 +4090,7 @@ struct Renderer::Impl {
             gpu->color = vcol;
         }
         if (!gpu->ok) return false;
-        setMaterial(m, mesh.matrixWorld.determinant() < 0, vcol, false, nullptr, false, nt, tbn.program);
+        setMaterial(m, det3(mesh.matrixWorld.elements) < 0, vcol, false, nullptr, false, nt, tbn.program);
         if (perObjectLights && lighting == 1) selectLights(mesh);
         // uniforms
         float pm[16];
@@ -4405,12 +4409,12 @@ struct Renderer::Impl {
                 // drawn with the tangent-frame vertex shader
             } else if (SkinGpu* gs = o->isSkinnedMesh() && !sc.overrideMaterial ? gpuSkin(static_cast<SkinnedMesh&>(mesh)) : nullptr) {
                 bool vcol = m->vertexColors && gs->parts.color;
-                setMaterial(*m, mesh.matrixWorld.determinant() < 0, vcol, false, nullptr, false, nullptr, skinp.program);
+                setMaterial(*m, det3(mesh.matrixWorld.elements) < 0, vcol, false, nullptr, false, nullptr, skinp.program);
                 if (perObjectLights && lighting == 1) selectLights(mesh);
                 drawSkinnedGpu(static_cast<SkinnedMesh&>(mesh), *gs, it.start, it.count, cam, cam.matrixWorldInverse, vcol);
             } else {
                 bool vcol = m->vertexColors && mesh.geometry->color;
-                setMaterial(*m, mesh.matrixWorld.determinant() < 0, vcol, false, nullptr);
+                setMaterial(*m, det3(mesh.matrixWorld.elements) < 0, vcol, false, nullptr);
                 if (perObjectLights && lighting == 1) selectLights(mesh);
                 loadModelView(mesh.modelViewMatrix);
                 const float* sp = nullptr;

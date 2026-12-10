@@ -248,3 +248,10 @@ third_party/                    stb_image.h, font8x8_basic.h
   scene's lights and material. Exact per-pixel 1D LUT (verified in Citra with an inverted / posterized / sRGB curve).
 - Index attributes keep the element size (1 / 2) in `glAux_`: never pass it to `onBufferDelete` as a buffer name (it
   deleted GL buffer 1 / 2 = another mesh's buffer).
+
+## Per-draw CPU cost (2026-12-10)
+- Most of a draw's CPU time is in Opengl3DS (see its CLAUDE.md "Per-draw CPU cost"); here `applyTev` returns after one
+  compare of the used stages when the program is unchanged (consecutive draws of one material) and copies only the used
+  stages, and mirroring tests use `det3` of the world matrix (affine: same sign as the 4x4 determinant).
+- Profiling: temporary `svcGetSystemTick` scopes around drawItem / setMaterial / drawGeometry and Opengl3DS's draw path
+  (Citra counts instructions; each scope adds ~1 us, so compare totals without them).
