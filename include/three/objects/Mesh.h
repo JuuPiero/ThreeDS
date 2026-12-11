@@ -110,6 +110,11 @@ public:
     Ptr<BufferAttribute> instanceMatrix;  // itemSize 16 (column-major matrices)
     Ptr<BufferAttribute> instanceColor;   // itemSize 3, created by setColorAt
     int count;
+    // ThreeDS extension (occlusion culling): instances skipped while hiddenCount > 0 — hiddenInstances[i]
+    // 1 = by camera draws only (shadow maps and planar shadows still draw it), 2 = by shadows too; shorter
+    // = drawn. Set before a render call, reset after it: nothing is re-uploaded.
+    std::vector<uint8_t> hiddenInstances;
+    int hiddenCount = 0;
     InstanceBatching batching = InstanceBatching::Auto;
     std::optional<Box3> boundingBox;
     std::optional<Sphere> boundingSphere;

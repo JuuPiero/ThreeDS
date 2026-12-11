@@ -3035,6 +3035,13 @@ struct Renderer::Impl {
         unmapChunks(c);
     }
 
+    // InstancedMesh::hiddenInstances (occlusion culling): skipped by camera draws
+    static bool instanceHidden(const InstancedMesh& im, int i) {
+        return im.hiddenCount > 0 && (size_t)i < im.hiddenInstances.size() && im.hiddenInstances[(size_t)i];
+    }
+    static bool instanceShadowHidden(const InstancedMesh& im, int i) {
+        return im.hiddenCount > 0 && (size_t)i < im.hiddenInstances.size() && im.hiddenInstances[(size_t)i] == 2;
+    }
     void drawInstanced(InstancedMesh& im, const Material& m, int start, int count, const Camera& cam) {
         BufferGeometry& g = *im.geometry;
         if (!g.position || im.count <= 0) return;
@@ -3088,6 +3095,21 @@ struct Renderer::Impl {
                 }
                 enableArray(GL_COLOR_ARRAY, arrColor, c->hasColor);
                 bindElementBuffer(ch.ibo);
+                if (im.hiddenCount > 0) {
+                    // hidden instances: one draw per run of the others (their slots' triangles are consecutive)
+                    for (int a = 0; a < slots;) {
+                        while (a < slots && instanceHidden(im, ch.first + a)) a++;
+                        int b = a;
+                        while (b < slots && !instanceHidden(im, ch.first + b)) b++;
+                        if (b > a) {
+                            glDrawElements(GL_TRIANGLES, (b - a) * c->idxPer, GL_UNSIGNED_SHORT,
+                                           (const void*)((size_t)a * (size_t)c->idxPer * sizeof(uint16_t)));
+                            countDraw((b - a) * c->idxPer, 0);
+                        }
+                        a = b;
+                    }
+                    continue;
+                }
                 glDrawElements(GL_TRIANGLES, slots * c->idxPer, GL_UNSIGNED_SHORT, nullptr);
                 countDraw(slots * c->idxPer, 0);
             }
@@ -3142,7 +3164,8 @@ struct Renderer::Impl {
         const float* W = im.matrixWorld.elements;
         float ws = std::sqrt(W[0] * W[0] + W[1] * W[1] + W[2] * W[2]);
         bool cull = im.frustumCulled;
-        if (cull && im.boundingSphere) {
+        const bool hidden = im.hiddenCount > 0;
+        if (cull && im.boundingSphere && !hidden) {
             Sphere s = *im.boundingSphere;
             s.applyMatrix4(im.matrixWorld);
             bool inside = true;
@@ -3150,7 +3173,7 @@ struct Renderer::Impl {
             cull = !inside;
         }
         int movers = (int)c.movers.size();
-        if (!cull) {
+        if (!cull && !hidden) {
             for (int k0 = 0; k0 < movers; k0 += kPaletteK) {
                 int n = std::min(kPaletteK, movers - k0);
                 glUniform4fv(pal.uInst, n * 4, &c.moverData[(size_t)k0 * 16]);
@@ -3164,6 +3187,7 @@ struct Renderer::Impl {
         int n = 0;
         for (int k = 0; k <= movers; k++) {
             if (k < movers) {
+                if (hidden && instanceHidden(im, c.movers[(size_t)k])) continue;
                 const float* d = &c.moverData[(size_t)k * 16];
                 // instance space -> mesh space -> world
                 float cx = d[0] * gs.center.x + d[1] * gs.center.y + d[2] * gs.center.z + d[3];
@@ -3174,7 +3198,7 @@ struct Renderer::Impl {
                              W[2] * cx + W[6] * cy + W[10] * cz + W[14]);
                 float is = std::sqrt(d[0] * d[0] + d[4] * d[4] + d[8] * d[8]);
                 s.radius = gs.radius * is * ws;
-                if (!frustum.intersectsSphere(s)) continue;
+                if (cull && !frustum.intersectsSphere(s)) continue;
                 std::memcpy(sc + n * 16, d, 64);
                 n++;
                 if (n < kPaletteK) continue;
@@ -3197,7 +3221,7 @@ struct Renderer::Impl {
         const Camera& cam = *camera;
         for (int k = 0; k < n; k++) {
             int i = list ? list[k] : k;
-            if (i >= im.count) continue;
+            if (i >= im.count || instanceHidden(im, i)) continue;
             im.getMatrixAt(i, inst);
             world.multiplyMatrices(im.matrixWorld, inst);
             if (im.frustumCulled) {
@@ -3660,6 +3684,7 @@ struct Renderer::Impl {
             InstancedMesh& im = static_cast<InstancedMesh&>(mesh);
             Matrix4 inst, world;
             for (int i = 0; i < im.count; i++) {
+                if (instanceShadowHidden(im, i)) continue;
                 im.getMatrixAt(i, inst);
                 world.multiplyMatrices(im.matrixWorld, inst);
                 mv.multiplyMatrices(lc.matrixWorldInverse, world);
@@ -3903,6 +3928,7 @@ struct Renderer::Impl {
                     SW.multiplyMatrices(S, im.matrixWorld);
                     bool identity = im.matrixWorld.equals(Matrix4());
                     for (int i = 0; i < im.count; i++) {
+                        if (instanceShadowHidden(im, i)) continue;
                         im.getMatrixAt(i, inst);
                         if (identity) world = inst;  // (Pia's instanced groups sit at the origin)
                         else world.multiplyMatrices(im.matrixWorld, inst);
