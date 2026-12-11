@@ -4763,8 +4763,11 @@ void Renderer::render(Scene& scene, Camera& camera) {
                     I.planarLights.push_back(l);
             I.planarActive = !I.planarLights.empty();
         } else {
+            // GPU profiling (gl3dsGpuMarker): shadow map passes as their own section
+            const char* prevLabel = gl3dsGpuMarker("shadow maps");
             I.renderShadowMaps(scene);
             if (!I.shadowLights.empty()) restoreTarget_();
+            if (prevLabel) gl3dsGpuMarker(prevLabel);
         }
     }
     if (sortObjects) {
@@ -4810,7 +4813,11 @@ void Renderer::render(Scene& scene, Camera& camera) {
     }
     I.setupLights(camera);
     for (const RenderItem& it : I.opaque) I.drawItem(it, scene, camera);
-    if (I.planarActive) I.drawPlanarShadows(scene, camera);
+    if (I.planarActive) {
+        const char* prevLabel = gl3dsGpuMarker("planar shadows");
+        I.drawPlanarShadows(scene, camera);
+        if (prevLabel) gl3dsGpuMarker(prevLabel);
+    }
     for (const RenderItem& it : I.transparent) I.drawItem(it, scene, camera);
     // leave GL in a predictable state for user code
     I.setDepthMask(true);

@@ -520,6 +520,9 @@ bên thứ ba), `assets/models` (xem `assets/models/CREDITS.md`: Fox — CC0 / C
   frame (vertex ring); environment map, tone mapping là tầng combiner (không tốn thêm lệnh vẽ);
   EffectComposer: mỗi pass một lệnh vẽ toàn màn hình, BloomPass 2 + 2×iterations lượt ở 1/4 kích
   thước, hai render target 512×256 (~1.5 MB VRAM cả depth).
+- Đo trên máy thật: khi Opengl3DS bật `gl3dsGpuProfile`, `Renderer::render` đặt marker "shadow maps" quanh các lượt
+  shadow map và "planar shadows" quanh bóng phẳng (rồi khôi phục tên của người gọi), nên thời gian GPU của chúng
+  được tách riêng khỏi phần còn lại của camera.
 
 ## Việc còn lại
 
