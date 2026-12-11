@@ -305,9 +305,9 @@ ngược nhau), một vertex shader picasso của thư viện quay nó theo mode
   mỗi frame (vật đổ bóng vẽ mặt sau như `shadowSide` của three.js), vật nhận bóng tra trên unit 0
   (texgen eye-linear + ma trận bóng; đèn spot dùng độ sâu tuyến tính và phép chia theo pixel), đèn
   được làm tối bởi bộ fragment lighting (ánh sáng ambient giữ nguyên). Một shadow map cho mỗi lần vẽ
-  (unit 0, thay cho envMap). **Chưa kiểm tra được**: Citra trên máy thử không ghi shadow map của PICA
-  (cần `VK_EXT_fragment_shader_interlock`, không có trên cả hai GPU) — chỉ xác nhận được là đèn bị
-  làm tối theo kết quả tra (đúng đèn, đúng vật nhận bóng). Cần kiểm tra trên máy thật.
+  (unit 0, thay cho envMap). **Đã kiểm tra bằng renderer phần mềm của Citra bản Qt** (đèn Directional và Spot; Vulkan
+  của Citra không mô phỏng shadow map của PICA trên máy thử). Trước bản sửa 2026-12 của Opengl3DS shadow map luôn
+  bị clear về độ sâu 0 (mọi vật nhận bóng tối hẳn). Chưa chạy trên máy thật.
 - `shadowMap.type = PlanarShadowMap` (mở rộng của ThreeDS, **đã kiểm tra**): vật đổ bóng được ép
   xuống mặt phẳng `shadowMap.plane` (mặc định y = 0) từ mỗi đèn đổ bóng (kể cả PointLight), pha tối
   với `planarOpacity × shadow.intensity` chỉ ở nơi có vật `receiveShadow` (stencil, không tối hai lần).
@@ -403,7 +403,7 @@ Biến đổi lại một khối 24 đỉnh trên CPU tốn ~12 µs (đọc / gh
 
 ## Giới hạn của PICA
 
-- **Shadow map của PICA chưa kiểm tra được trong Citra** (xem trên); một shadow map mỗi lần vẽ, không
+- **Shadow map của PICA chỉ kiểm tra được bằng renderer phần mềm của Citra bản Qt** (xem trên); một shadow map mỗi lần vẽ, không
   có PCF / bóng mềm (`radius`, `normalBias`, `shadow.intensity` bị bỏ qua), PointLight không có shadow
   map (dùng `PlanarShadowMap`). Bóng phẳng chỉ rơi trên một mặt phẳng.
 - **Unit 0 dùng chung**: cube map (envMap) và shadow map chỉ có ở unit 0 — vật nhận bóng thì bỏ
@@ -464,7 +464,7 @@ Mỗi thư mục trong `examples/` build ra một `.3dsx`; ảnh chụp từ Cit
 | `many_lights` | 16 đèn điểm trên lưới ô: mỗi ô dùng 8 đèn gần nhất. | `screenshots/many_lights.png` |
 | `envmap` | Sky box từ `CubeTextureLoader` (6 PNG trong romfs; mặt trời vàng ở +X, dải xanh ở +Z, hộp đánh dấu cùng hướng), cầu chrome (Basic), Phong Multiply 0.5, Lambert Mix, Phong Add, knot vàng Standard dùng `scene.environment`; màn dưới: ảnh equirect làm nền + envMap. | `screenshots/envmap.png` |
 | `normal_map` | Ba khối: normalMap (Phong), bumpMap (Standard), không map; màn dưới: mặt phẳng bricks + normal map dưới đèn điểm, cầu `normalScale` 1.5. | `screenshots/normal_map.png` |
-| `shadows` | Màn trên `PlanarShadowMap` (bóng của mặt trời + đèn spot), màn dưới shadow map PICA (chưa kiểm tra được trong Citra: mọi vật nhận bóng bị coi là trong bóng của mặt trời). | `screenshots/shadows.png` |
+| `shadows` | Màn trên `PlanarShadowMap` (bóng của mặt trời + đèn spot), màn dưới shadow map PICA (Citra Vulkan: mọi vật nhận bóng bị coi là trong bóng; renderer phần mềm của bản Qt: đúng). | `screenshots/shadows.png` |
 | `shader_chunks` | ShaderMaterial từ chunk (sóng, alpha test, fog, `cameraPosition`, uniform texture), GLSL có fragment lighting (`lights = true`), RawShaderMaterial GLSL 3.00, `defines` biên dịch lúc chạy; log `baked=3 compiled=1` và thông báo lỗi của chunk không hỗ trợ. | `screenshots/shader_chunks.png` |
 | `lines_points` | Hộp `EdgesGeometry` nét đứt, xoắn ốc nét đứt màu theo đỉnh, LineLoop dày, điểm phát sáng có `sizeAttenuation`; màn dưới (trực giao) điểm kích thước pixel, hình vuông và sóng nét đứt. | `screenshots/lines_points.png` |
 | `morph_lod` | Cầu 2 morph target ("spikes", "squash") chạy bằng AnimationMixer, hàng LOD đổi mức theo khoảng cách camera; màn dưới: 3 con cáo `SkeletonUtils::clone` mỗi con một clip. | `screenshots/morph_lod.png` |
@@ -492,8 +492,8 @@ bên thứ ba), `assets/models` (xem `assets/models/CREDITS.md`: Fox — CC0 / C
   `screenshots/<ví-dụ>.png` + log; `tools/crop.ps1` phóng to một vùng ảnh.
   Nếu Citra chết với `vk::OutOfDeviceMemoryError` trên GPU NVIDIA (heap BAR bị ứng dụng khác chiếm),
   thêm `physical_device = 1` (GPU AMD tích hợp) vào `[Renderer]` của bản portable rồi bỏ sau khi chụp.
-- Citra không kiểm tra được: **shadow map của PICA** (Citra Vulkan cần
-  `VK_EXT_fragment_shader_interlock`; GPU NVIDIA bị đưa vào danh sách đen, GPU AMD không có), thời
+- Citra Vulkan không kiểm tra được **shadow map của PICA** (cần `VK_EXT_fragment_shader_interlock`; GPU NVIDIA bị
+  đưa vào danh sách đen, GPU AMD không có) — dùng renderer phần mềm của `citra-qt.exe`; cũng không kiểm tra được thời
   gian chạy thật trên ARM11 (thời gian đo trong Citra không có ý
   nghĩa), hiển thị 3D thật (chỉ xem được side-by-side), cảm ứng thật (ví dụ picking dùng ngón tay
   demo), giới hạn bộ nhớ thật.

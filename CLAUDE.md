@@ -231,7 +231,10 @@ third_party/                    stb_image.h, font8x8_basic.h
 - Citra on this PC: the NVIDIA Vulkan device sometimes fails with vk::OutOfDeviceMemoryError (BAR heap
   used by other apps); `physical_device = 1` under `[Renderer]` of the portable config selects the
   AMD iGPU (back up / restore the config). Neither GPU has VK_EXT_fragment_shader_interlock, so PICA
-  shadow rendering is not emulated (OpenGL / software renderers do not start in this SDL build).
+  shadow rendering is not emulated by Vulkan (OpenGL / software renderers do not start in this SDL build). Check
+  shadow maps with citra-qt.exe's SOFTWARE renderer instead (portable copy + the Qt DLLs / plugins of a full Citra,
+  user/config/qt-config.ini: [Renderer] graphics_api\default=false, graphics_api=0); verified 2026-12 after the
+  Opengl3DS shadow-clear fix (maps were cleared to depth 0 before).
 - Heredocs with long bodies fail in the Bash tool ("unexpected EOF"): write files with the Write tool.
 - Opengl3DS before 17e7011 lit every ff_texgen draw (env-mapped / shadow-receiving lit materials) from the
   wrong side (GLSL routed gl3ds_EyeNormal as -normal): screenshots of envmap / Standard + scene.environment
