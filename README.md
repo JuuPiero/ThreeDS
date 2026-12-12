@@ -320,8 +320,10 @@ ngược nhau), một vertex shader picasso của thư viện quay nó theo mode
   vật nhận bóng dùng `ShaderMaterial` cũng được; không cần depth test: vật vẽ đè lên vật nhận bóng xoá dấu stencil).
   `shadowMap.planarMultiply = true` + `planarColor`: nhân màu nơi có bóng với `planarColor` (ví dụ ambient /
   (ambient + đèn) từng kênh: bóng giữ phần ánh sáng môi trường như shadow map). Chỉ các tam giác quay về
-  phía đèn được ép (một lớp cho vật lồi); instance của InstancedMesh gộp chung một danh sách tam giác; vật
-  đứng yên dùng lại kết quả của frame trước. Vật không nhận bóng xoá dấu stencil chỗ nó vẽ (bóng không đè lên
+  phía đèn được ép (một lớp cho vật lồi); mesh lồi (cầu, trụ, hộp, capsule...) chỉ vẽ bao lồi của các đỉnh đã ép
+  (ít tam giác hơn nhiều, kết quả như cũ); instance của InstancedMesh gộp chung một danh sách tam giác; vật
+  đứng yên (kể cả instance của InstancedMesh) dùng lại kết quả của frame trước và nằm sẵn trong một buffer GPU,
+  chỉ upload lại khi tập vật đứng yên thay đổi. Vật không nhận bóng xoá dấu stencil chỗ nó vẽ (bóng không đè lên
   chân vật đứng trên mặt phẳng).
 
 **Điểm / đường**: `LineDashedMaterial` (`dashSize`, `gapSize`, `scale`) + `computeLineDistances()`

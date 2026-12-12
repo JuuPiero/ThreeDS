@@ -185,8 +185,22 @@ third_party/                    stb_image.h, font8x8_basic.h
   state), casters are flattened on the CPU (positions divided by w, drawn with
   the plain view matrix) and blended where the stencil is 0x80 (INCR → no double darkening). Only
   light-facing triangles (cached object-space face normals per geometry, cofactor test), all casters in
-  one triangle list through a stream VBO (`drawSoup`; client arrays go through Opengl3DS's frame ring),
-  still meshes reuse last frame's list (`planarCache`). Non-receivers clear bit 0x80 where they draw.
+  one triangle list through a stream VBO (`drawSoup`; client arrays go through Opengl3DS's frame ring).
+  Convex geometries (`convexMesh`: every vertex behind every face plane, tested once per geometry version,
+  only from 32 triangles (a cube's hull saves nothing) up to 600k triangle x vertex checks = the
+  primitives) draw the 2D convex hull of their flattened vertices as a fan instead (`planarHull`: exact,
+  a 32 x 16 sphere ~50 triangles instead of ~480; only contour vertices — welded (`weldVertices`, uv seams)
+  vertices touching a light-facing and a back / edge-on triangle — are flattened (directional) and sorted;
+  point / spot lights only while every vertex is on one side of the light). Keep `planarHull` out of the
+  `flatten` lambda: grown by it, the lambda stopped being inlined and the triangle loop got ~15 % slower
+  on Citra. Caches per planar light (`planarCaches[i]`): a still caster (same world matrix, light, plane,
+  geometry versions; InstancedMesh: same instance matrices and shadow-hidden instances, compared by value
+  — Pia rewrites unchanged groups) reuses its triangles; when the still casters' lists exceed one list
+  (3000 triangles) they live in one retained VBO uploaded again only when the (cache, gen) sequence changes
+  (`seq`), smaller ones are copied into the streamed list (one draw). Moving casters still stream. Before
+  2026-12 InstancedMesh casters were re-flattened every frame and every list was copied + uploaded per
+  frame (Pia Occlusion sample on Citra: planar shadows 50 ms -> 0.6 ms of the frame).
+  Non-receivers clear bit 0x80 where they draw.
   The cofactor test is `n_obj . (cof^T L)` with c<ij> = the adjugate (cofactor of row j, column i): it
   used the transpose until 2026-12, right only for unrotated casters (rotated ones lost triangles: holes /
   comb-shaped edges in their shadows). The shadow pass has NO depth test: the stencil mark already means

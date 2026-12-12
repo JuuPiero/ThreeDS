@@ -3841,7 +3841,13 @@ struct Renderer::Impl {
         sm.stencilFuncMask = 0xFF;
         sm.stencilZPass = IncrementStencilOp;
         sm.fog = false;
+        size_t li = 0;
+        if (planarCaches.size() < planarLights.size()) planarCaches.resize(planarLights.size());
         for (Light* l : planarLights) {
+            PlanarLightCache& lc = planarCaches[li++];
+            lc.seqTmp.clear();
+            // (bounded; only here: seqTmp keeps pointers into the map during the caster loop)
+            if (lc.meshes.size() > 1024) lc.meshes.clear(), lc.seq.clear();
             Vector3 lp, tp;
             lp.setFromMatrixPosition(l->matrixWorld);
             Vector4 L(lp.x, lp.y, lp.z, 1);
@@ -3885,24 +3891,36 @@ struct Renderer::Impl {
                     mesh.applyMorphTargets();
                     if (!mesh.morphedPositions.empty()) sp = mesh.morphedPositions.data();
                 }
-                // a still mesh (same world matrix, light, plane and geometry as last frame): its triangles again
+                // a still mesh (same world matrix, light, plane and geometry as last frame — instanced: same instance
+                // matrices and shadow-hidden instances too): its triangles again
                 PlanarCache* pc = nullptr;
-                if (!sp && !mesh.isInstancedMesh()) {
-                    if (planarCache.size() > 1024) planarCache.clear();
-                    pc = &planarCache[&mesh];
+                if (!sp) {
+                    pc = &lc.meshes[&mesh];
                     float key[24];
                     std::memcpy(key, mesh.matrixWorld.elements, 16 * sizeof(float));
                     key[16] = L.x, key[17] = L.y, key[18] = L.z, key[19] = L.w;
                     key[20] = plane.x, key[21] = plane.y, key[22] = plane.z, key[23] = plane.w;
                     uint32_t iv = mesh.geometry->index ? mesh.geometry->index->version() : 0;
-                    if (pc->geometry == mesh.geometry.get() && pc->posVersion == pos->version() && pc->idxVersion == iv && std::memcmp(pc->key, key, sizeof key) == 0) {
-                        planarSoup.insert(planarSoup.end(), pc->soup.begin(), pc->soup.end());
-                        if (planarSoup.size() >= 9000 * 3) {
-                            drawSoup(planarSoup.data(), (int)(planarSoup.size() / 3));
-                            planarSoup.clear();
-                        }
+                    bool same = pc->geometry == mesh.geometry.get() && pc->posVersion == pos->version() && pc->idxVersion == iv &&
+                                std::memcmp(pc->key, key, sizeof key) == 0;
+                    if (mesh.isInstancedMesh()) {
+                        // compared, not versioned: an owner may rewrite unchanged instances (Pia's instanced groups do)
+                        const InstancedMesh& im = static_cast<const InstancedMesh&>(mesh);
+                        size_t nf = (size_t)std::max(im.count, 0) * 16;
+                        const float* m = im.instanceMatrix->floats();
+                        planarHiddenTmp.clear();
+                        if (im.hiddenCount > 0)
+                            for (int i = 0; i < im.count; i++) planarHiddenTmp.push_back(instanceShadowHidden(im, i) ? 1 : 0);
+                        same = same && pc->inst.size() == nf && std::memcmp(pc->inst.data(), m, nf * sizeof(float)) == 0 &&
+                               pc->hidden == planarHiddenTmp;
+                        if (!same) pc->inst.assign(m, m + nf), pc->hidden = planarHiddenTmp;
+                    }
+                    if (same) {
+                        // drawn below from the light's retained buffer
+                        lc.seqTmp.push_back({pc, pc->gen});
                         continue;
                     }
+                    pc->gen = ++planarGen;
                     pc->geometry = mesh.geometry.get(), pc->posVersion = pos->version(), pc->idxVersion = iv;
                     std::memcpy(pc->key, key, sizeof key);
                 }
@@ -3928,15 +3946,19 @@ struct Renderer::Impl {
                 // object-space face normals (cached per geometry while its positions / indices don't change;
                 // skinned / morphed positions: computed for this draw)
                 const float* fn = nullptr;
+                bool convex = false;
+                const int* weld = nullptr;  // convex: welded vertex ids (FaceNormals::weld)
                 {
                     std::vector<float>* dst = &planarFaceTmp;
                     bool fresh = true;
+                    FaceNormals* fc = nullptr;
                     if (!sp) {
                         FaceNormals& c = faceNormals[mesh.geometry.get()];
                         uint32_t iv = idx ? idx->version() : 0;
                         fresh = c.posVersion != pos->version() || c.idxVersion != iv || (int)c.n.size() != tri;
                         c.posVersion = pos->version(), c.idxVersion = iv;
                         dst = &c.n;
+                        fc = &c;
                     }
                     if (fresh) {
                         dst->resize((size_t)tri);
@@ -3954,6 +3976,27 @@ struct Renderer::Impl {
                         }
                     }
                     fn = dst->data();
+                    if (fc) {
+                        if (fresh) {
+                            fc->convex = convexMesh(src, stride, pos, n, fn, tri);
+                            if (fc->convex) weldVertices(src, stride, pos, n, fc->weld);
+                        }
+                        convex = fc->convex;
+                        weld = fc->weld.data();
+                    }
+                }
+                // plane axes for the 2D hull of convex casters (u, then v)
+                float hullU[6] = {0, 0, 0, 0, 0, 0};
+                if (convex) {
+                    float ax = std::fabs(plane.y) < 0.9f ? 0.0f : 1.0f, ay = 1.0f - ax;
+                    float ux = -plane.z * ay, uy = plane.z * ax, uz = plane.x * ay - plane.y * ax;
+                    float ul = std::sqrt(ux * ux + uy * uy + uz * uz);
+                    if (ul < 1e-6f) convex = false;
+                    else {
+                        ux /= ul, uy /= ul, uz /= ul;
+                        hullU[0] = ux, hullU[1] = uy, hullU[2] = uz;
+                        hullU[3] = plane.y * uz - plane.z * uy, hullU[4] = plane.z * ux - plane.x * uz, hullU[5] = plane.x * uy - plane.y * ux;
+                    }
                 }
                 // M = S * world (the flattening); world = the caster's (instance's) matrix
                 auto flatten = [&](const Matrix4& M, const Matrix4& world) {
@@ -3979,13 +4022,23 @@ struct Renderer::Impl {
                     const float sgn = 1.0f;
                     // directional lights: an affine projection (w constant)
                     bool affine = std::fabs(e[3]) + std::fabs(e[7]) + std::fabs(e[11]) < 1e-12f;
+                    // convex casters: their hull (planarHull; directional lights flatten only the contour vertices).
+                    // Kept out of this lambda: grown by it, the lambda wasn't inlined any more and the triangle loop
+                    // below got ~15 % slower on Citra
+                    if (convex && affine) {
+                        planarHull(e, wm, L, lo, false, src, stride, pos, n, tri, fn, weld, hullU);
+                        return;
+                    }
                     float iw0 = 1.0f / (std::fabs(e[15]) < 1e-6f ? 1e-6f : e[15]);
+                    int wPos = 0, wNeg = 0;
                     for (int i = 0; i < n; i++) {
                         const float* q = src ? src + (size_t)i * stride : nullptr;
                         float x = q ? q[0] : pos->getX(i), y = q ? q[1] : pos->getY(i), z = q ? q[2] : pos->getZ(i);
                         float iw = iw0;
                         if (!affine) {
                             float w = e[3] * x + e[7] * y + e[11] * z + e[15];
+                            if (w > 1e-6f) wPos++;
+                            else wNeg++;
                             if (std::fabs(w) < 1e-6f) w = 1e-6f;
                             iw = 1.0f / w;
                         }
@@ -3993,6 +4046,11 @@ struct Renderer::Impl {
                         o[0] = (e[0] * x + e[4] * y + e[8] * z + e[12]) * iw;
                         o[1] = (e[1] * x + e[5] * y + e[9] * z + e[13]) * iw;
                         o[2] = (e[2] * x + e[6] * y + e[10] * z + e[14]) * iw;
+                    }
+                    // point / spot lights: the hull only while every vertex is in front of the light
+                    if (convex && (wPos == 0 || wNeg == 0)) {
+                        planarHull(e, wm, L, lo, true, src, stride, pos, n, tri, fn, weld, hullU);
+                        return;
                     }
                     for (int k = 0; k + 2 < tri; k += 3) {
                         int i0 = planarIdx[(size_t)k], i1 = planarIdx[(size_t)k + 1], i2 = planarIdx[(size_t)k + 2];
@@ -4014,12 +4072,8 @@ struct Renderer::Impl {
                         planarSoup.insert(planarSoup.end(), {o0[0], o0[1], o0[2], o1[0], o1[1], o1[2], o2[0], o2[1], o2[2]});
                     }
                 };
-                auto flush = [&]() {
-                    if (planarSoup.size() >= 9000 * 3) {
-                        drawSoup(planarSoup.data(), (int)(planarSoup.size() / 3));
-                        planarSoup.clear();
-                    }
-                };
+                // (a cached mesh's soup is kept whole until it was copied)
+                size_t start = planarSoup.size();
                 if (mesh.isInstancedMesh()) {
                     InstancedMesh& im = static_cast<InstancedMesh&>(mesh);
                     Matrix4 inst, world, SW, M;
@@ -4032,21 +4086,42 @@ struct Renderer::Impl {
                         else world.multiplyMatrices(im.matrixWorld, inst);
                         M.multiplyMatrices(SW, inst);
                         flatten(M, world);
-                        flush();
+                        if (!pc) flushSoup(false), start = planarSoup.size();
                     }
                 } else {
-                    size_t start = planarSoup.size();
                     Matrix4 M;
                     M.multiplyMatrices(S, mesh.matrixWorld);
                     flatten(M, mesh.matrixWorld);
-                    if (pc) pc->soup.assign(planarSoup.begin() + (ptrdiff_t)start, planarSoup.end());
-                    flush();
                 }
+                if (pc) pc->soup.assign(planarSoup.begin() + (ptrdiff_t)start, planarSoup.end());
+                flushSoup(false);
             }
-            if (!planarSoup.empty()) {
-                drawSoup(planarSoup.data(), (int)(planarSoup.size() / 3));
+            // Casters unchanged since last frame: their cached triangles in one buffer object, uploaded again only
+            // when that set changes (copying + uploading ~1 MB of soup per frame was most of the remaining cost).
+            // Less than one list of them: copied into the streamed list instead (a second draw cost more)
+            size_t stillFloats = 0;
+            for (auto& e : lc.seqTmp) stillFloats += e.first->soup.size();
+            if (stillFloats < 9000 * 3) {
+                for (auto& e : lc.seqTmp) planarSoup.insert(planarSoup.end(), e.first->soup.begin(), e.first->soup.end());
+                lc.seq.clear();
+                lc.verts = 0;
+            }
+            flushSoup(true);
+            if (stillFloats >= 9000 * 3 && lc.seqTmp != lc.seq) {
+                lc.seq.swap(lc.seqTmp);
+                size_t floats = 0;
+                for (auto& e : lc.seq) floats += e.first->soup.size();
+                planarSoup.reserve(floats);
+                for (auto& e : lc.seq) planarSoup.insert(planarSoup.end(), e.first->soup.begin(), e.first->soup.end());
+                lc.verts = (int)(planarSoup.size() / 3);
+                if (!lc.vbo && lc.verts) glGenBuffers(1, &lc.vbo);
+                if (lc.vbo) {
+                    bindArrayBuffer(lc.vbo);
+                    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)lc.verts * 12, lc.verts ? planarSoup.data() : nullptr, GL_STATIC_DRAW);
+                }
                 planarSoup.clear();
             }
+            for (int at = 0; at < lc.verts; at += 9000) drawStill(lc.vbo, at, std::min(9000, lc.verts - at));
             if (!planarGpu.empty()) {
                 // every triangle (no light-facing selection on the GPU): the stencil test + increment still
                 // darkens each pixel once
@@ -4064,18 +4139,202 @@ struct Renderer::Impl {
     }
     std::vector<SkinnedMesh*> planarGpu;
     std::vector<float> planarPos, planarSoup, planarFaceTmp;
+    std::vector<uint8_t> planarHiddenTmp;
+    // draws the soup in lists of at most 3000 triangles: every full list (all: the rest too)
+    void flushSoup(bool all) {
+        const size_t chunk = 9000 * 3;  // floats
+        size_t at = 0, size = planarSoup.size();
+        while (size - at >= chunk || (all && at < size)) {
+            size_t k = std::min(chunk, size - at);
+            drawSoup(planarSoup.data() + at, (int)(k / 3));
+            at += k;
+        }
+        if (at == size) planarSoup.clear();
+        else if (at) planarSoup.erase(planarSoup.begin(), planarSoup.begin() + (ptrdiff_t)at);
+    }
     struct FaceNormals {
         uint32_t posVersion = ~0u, idxVersion = ~0u;
+        bool convex = false;   // every vertex behind or on every triangle's plane (convexMesh)
+        std::vector<int> weld;  // convex: per vertex, the lowest index of a vertex at the same position (uv seams)
         std::vector<float> n;  // per triangle (at its first index slot): object-space normal, unnormalized
     };
+    // Is the mesh convex (every vertex behind or on the plane of every triangle, with a tolerance of 1e-4 of the
+    // mesh's size)? O(triangles x vertices), once per geometry version: only for small meshes (the primitives),
+    // bigger ones (models, static batches) count as not convex. Below 32 triangles (a cube) the hull saves nothing
+    // and costs more than the light-facing triangles: not convex either. planarIdx holds the triangle indices.
+    bool convexMesh(const float* src, int stride, const BufferAttribute* pos, int n, const float* fn, int tri) {
+        if (n < 4 || tri < 32 * 3 || (int64_t)(tri / 3) * n > 600000) return false;
+        auto at = [&](int i, float* v) {
+            const float* q = src ? src + (size_t)i * stride : nullptr;
+            v[0] = q ? q[0] : pos->getX(i), v[1] = q ? q[1] : pos->getY(i), v[2] = q ? q[2] : pos->getZ(i);
+        };
+        float mn[3] = {1e30f, 1e30f, 1e30f}, mx[3] = {-1e30f, -1e30f, -1e30f}, v[3];
+        for (int i = 0; i < n; i++) {
+            at(i, v);
+            for (int c = 0; c < 3; c++) mn[c] = std::min(mn[c], v[c]), mx[c] = std::max(mx[c], v[c]);
+        }
+        float ext = std::max(mx[0] - mn[0], std::max(mx[1] - mn[1], mx[2] - mn[2]));
+        if (!(ext > 0)) return false;
+        bool any = false;
+        for (int k = 0; k + 2 < tri; k += 3) {
+            const float* nn = fn + k;
+            float len = std::sqrt(nn[0] * nn[0] + nn[1] * nn[1] + nn[2] * nn[2]);
+            if (len < 1e-12f) continue;  // degenerate (a sphere's pole triangles)
+            any = true;
+            float p[3];
+            at(planarIdx[(size_t)k], p);
+            float d0 = nn[0] * p[0] + nn[1] * p[1] + nn[2] * p[2], tol = 1e-4f * ext * len;
+            for (int i = 0; i < n; i++) {
+                at(i, v);
+                if (nn[0] * v[0] + nn[1] * v[1] + nn[2] * v[2] - d0 > tol) return false;
+            }
+        }
+        return any;
+    }
+    // out[i] = the first vertex (by index) at vertex i's exact position
+    void weldVertices(const float* src, int stride, const BufferAttribute* pos, int n, std::vector<int>& out) {
+        auto at = [&](int i, int c) {
+            const float* q = src ? src + (size_t)i * stride : nullptr;
+            return q ? q[c] : c == 0 ? pos->getX(i) : c == 1 ? pos->getY(i) : pos->getZ(i);
+        };
+        std::vector<int> order((size_t)n);
+        for (int i = 0; i < n; i++) order[(size_t)i] = i;
+        auto less = [&](int a, int b) {
+            for (int c = 0; c < 3; c++) {
+                float x = at(a, c), y = at(b, c);
+                if (x != y) return x < y;
+            }
+            return a < b;
+        };
+        std::sort(order.begin(), order.end(), less);
+        out.assign((size_t)n, 0);
+        for (size_t k = 0; k < order.size(); k++) {
+            int i = order[k];
+            bool same = k > 0 && at(order[k - 1], 0) == at(i, 0) && at(order[k - 1], 1) == at(i, 1) && at(order[k - 1], 2) == at(i, 2);
+            out[(size_t)i] = same ? out[(size_t)order[k - 1]] : i;  // (sorted by index within a position: i is the lowest)
+        }
+    }
+    std::vector<uint8_t> planarMark;
+    // A convex caster's shadow is the convex hull of its flattened vertices (the projection onto a plane, affine or
+    // projective with every vertex in front of the light, keeps convexity): a fan of ~1.5 x radial segments
+    // triangles instead of every light-facing one (a 32 x 16 sphere: ~50 instead of ~480 — the copies / uploads of
+    // the soup were most of the frame in scenes with a few hundred sphere casters). Only contour vertices (welded
+    // vertices with a light-facing and a back / edge-on triangle around them: the hull's corners are among their
+    // projections) go into the hull. e = S * world, wm = world, lo = the light in object space (directional) or
+    // (0, 0, 0, w); projected: planarPos already holds every flattened vertex (else: directional, the contour
+    // vertices are flattened here). uv = the plane's axes (u, v). Appends the fan to planarSoup.
+    void planarHull(const float* e, const float* wm, const Vector4& L, const float* lo, bool projected, const float* src, int stride,
+                    const BufferAttribute* pos, int n, int tri, const float* fn, const int* weld, const float* uv) {
+        const float c00 = wm[5] * wm[10] - wm[9] * wm[6], c01 = wm[8] * wm[6] - wm[4] * wm[10], c02 = wm[4] * wm[9] - wm[8] * wm[5];
+        const float c10 = wm[9] * wm[2] - wm[1] * wm[10], c11 = wm[0] * wm[10] - wm[8] * wm[2], c12 = wm[8] * wm[1] - wm[0] * wm[9];
+        const float c20 = wm[1] * wm[6] - wm[5] * wm[2], c21 = wm[4] * wm[2] - wm[0] * wm[6], c22 = wm[0] * wm[5] - wm[4] * wm[1];
+        const bool dir = lo[3] == 0;
+        const float l0 = lo[0], l1 = lo[1], l2 = lo[2];
+        if ((int)planarMark.size() < n) planarMark.resize((size_t)n);
+        std::memset(planarMark.data(), 0, (size_t)n);
+        for (int k = 0; k + 2 < tri; k += 3) {
+            const float* nn = fn + k;
+            float f;
+            if (dir) f = nn[0] * l0 + nn[1] * l1 + nn[2] * l2;
+            else {
+                int i0 = planarIdx[(size_t)k];
+                const float* q = src ? src + (size_t)i0 * stride : nullptr;
+                float x = q ? q[0] : pos->getX(i0), y = q ? q[1] : pos->getY(i0), z = q ? q[2] : pos->getZ(i0);
+                float tx = L.x - (wm[0] * x + wm[4] * y + wm[8] * z + wm[12]), ty = L.y - (wm[1] * x + wm[5] * y + wm[9] * z + wm[13]),
+                      tz = L.z - (wm[2] * x + wm[6] * y + wm[10] * z + wm[14]);
+                f = nn[0] * (c00 * tx + c01 * ty + c02 * tz) + nn[1] * (c10 * tx + c11 * ty + c12 * tz) + nn[2] * (c20 * tx + c21 * ty + c22 * tz);
+            }
+            uint8_t bit = f > 0 ? 1 : 2;
+            planarMark[(size_t)weld[planarIdx[(size_t)k]]] |= bit;
+            planarMark[(size_t)weld[planarIdx[(size_t)k + 1]]] |= bit;
+            planarMark[(size_t)weld[planarIdx[(size_t)k + 2]]] |= bit;
+        }
+        if ((int)hullPts.size() < n) hullPts.resize((size_t)n);
+        const float iw = 1.0f / (std::fabs(e[15]) < 1e-6f ? 1e-6f : e[15]);  // (not projected = affine)
+        int m = 0;
+        for (int pass = 0; pass < 2 && m < 3; pass++) {
+            m = 0;  // (pass 1: fewer than 3 contour vertices — every vertex)
+            for (int i = 0; i < n; i++) {
+                if (pass == 0 && (weld[i] != i || planarMark[(size_t)i] != 3)) continue;
+                float* o = &planarPos[(size_t)i * 3];
+                if (!projected) {
+                    const float* q = src ? src + (size_t)i * stride : nullptr;
+                    float x = q ? q[0] : pos->getX(i), y = q ? q[1] : pos->getY(i), z = q ? q[2] : pos->getZ(i);
+                    o[0] = (e[0] * x + e[4] * y + e[8] * z + e[12]) * iw;
+                    o[1] = (e[1] * x + e[5] * y + e[9] * z + e[13]) * iw;
+                    o[2] = (e[2] * x + e[6] * y + e[10] * z + e[14]) * iw;
+                }
+                hullPts[(size_t)m++] = {o[0] * uv[0] + o[1] * uv[1] + o[2] * uv[2], o[0] * uv[3] + o[1] * uv[4] + o[2] * uv[5], i};
+            }
+        }
+        int h = convexHull2D(hullPts.data(), m, hullIdx);
+        for (int k = 1; k + 1 < h; k++) {
+            const float* o0 = &planarPos[(size_t)hullIdx[0] * 3];
+            const float* o1 = &planarPos[(size_t)hullIdx[(size_t)k] * 3];
+            const float* o2 = &planarPos[(size_t)hullIdx[(size_t)k + 1] * 3];
+            planarSoup.insert(planarSoup.end(), {o0[0], o0[1], o0[2], o1[0], o1[1], o1[2], o2[0], o2[1], o2[2]});
+        }
+    }
+    struct HullPt {
+        float a, b;
+        int i;
+    };
+    std::vector<HullPt> hullPts;
+    std::vector<int> hullIdx;
+    std::vector<const HullPt*> hullStack;
+    // 2D convex hull (Andrew's monotone chain; duplicates and collinear points dropped): vertex indices of the hull
+    // in order into out, returns their count (< 3 = nothing to draw). Sorts pts.
+    int convexHull2D(HullPt* pts, int n, std::vector<int>& out) {
+        std::sort(pts, pts + n, [](const HullPt& p, const HullPt& q) { return p.a < q.a || (p.a == q.a && p.b < q.b); });
+        if ((int)out.size() < 2 * n + 1) out.resize((size_t)(2 * n + 1));
+        std::vector<const HullPt*>& h = hullStack;
+        if ((int)h.size() < 2 * n + 1) h.resize((size_t)(2 * n + 1));
+        auto cross = [](const HullPt* o, const HullPt* a, const HullPt* b) {
+            return (a->a - o->a) * (b->b - o->b) - (a->b - o->b) * (b->a - o->a);
+        };
+        int k = 0;
+        for (int i = 0; i < n; i++) {
+            while (k >= 2 && cross(h[(size_t)k - 2], h[(size_t)k - 1], &pts[i]) <= 0) k--;
+            h[(size_t)k++] = &pts[i];
+        }
+        for (int i = n - 2, t = k + 1; i >= 0; i--) {
+            while (k >= t && cross(h[(size_t)k - 2], h[(size_t)k - 1], &pts[i]) <= 0) k--;
+            h[(size_t)k++] = &pts[i];
+        }
+        int m = k - 1;
+        for (int i = 0; i < m; i++) out[(size_t)i] = h[(size_t)i]->i;
+        return m < 3 ? 0 : m;
+    }
     std::unordered_map<const BufferGeometry*, FaceNormals> faceNormals;
     struct PlanarCache {
         const BufferGeometry* geometry = nullptr;
         uint32_t posVersion = ~0u, idxVersion = ~0u;
         float key[24] = {};
-        std::vector<float> soup;  // the flattened light-facing triangles
+        uint32_t gen = 0;  // planarGen when soup was made
+        std::vector<float> soup;  // the flattened light-facing triangles (convex casters: their hull)
+        std::vector<float> inst;      // InstancedMesh: the instance matrices
+        std::vector<uint8_t> hidden;  // InstancedMesh: shadow-hidden instances (empty = none)
     };
-    std::unordered_map<const Mesh*, PlanarCache> planarCache;
+    // per planar light (index in planarLights): the caster caches and the retained buffer of still casters
+    struct PlanarLightCache {
+        std::unordered_map<const Mesh*, PlanarCache> meshes;
+        std::vector<std::pair<const PlanarCache*, uint32_t>> seq, seqTmp;  // still casters (cache, gen) in vbo
+        GLuint vbo = 0;
+        int verts = 0;
+    };
+    std::vector<PlanarLightCache> planarCaches;
+    uint32_t planarGen = 0;
+    // part of a retained position buffer as a triangle list (verts: a multiple of 3)
+    void drawStill(GLuint vbo, int first, int verts) {
+        bindArrayBuffer(vbo);
+        glVertexPointer(3, GL_FLOAT, 0, nullptr);
+        enableArray(GL_VERTEX_ARRAY, arrVertex, true);
+        enableArray(GL_NORMAL_ARRAY, arrNormal, false);
+        enableArray(GL_COLOR_ARRAY, arrColor, false);
+        for (int u = 0; u < 3; u++) enableTc(u, false);
+        glDrawArrays(GL_TRIANGLES, first, verts);
+        countDraw(verts, 0);
+    }
     std::vector<int> planarIdx;
     // CPU-made positions (planar shadows) in a buffer object: client arrays go through Opengl3DS's per-frame ring
     GLuint streamVbo = 0;
