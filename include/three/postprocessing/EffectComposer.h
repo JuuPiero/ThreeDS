@@ -168,4 +168,32 @@ private:
     void ensureTargets(RenderTarget* source);
 };
 
+// Wide glow with a downsample chain (three.js UnrealBloomPass's API, the filter of URP's bloom /
+// dual filtering): bright pass (color - threshold, rescaled to 0..1: 8-bit LDR) into a half-size
+// target, each mip half the previous (up to `nMips`, fewer for small images), 3 diagonal taps per
+// downsample (alternating diagonals), then back up: every mip is blended in place to
+// mix(mip, 3-tap tent of the lower mip, radius) by constant-color blending, and the half-size
+// result is added to the image with strength * tint (up to 4). `radius` = URP's scatter: how much
+// of the wider mips reaches the result. Mips use their whole power-of-two textures (the image is
+// stretched into them, taps scaled back to square pixels): clamp-to-edge sampling then sees no
+// texels outside the image. VRAM: 128 + 32 + 8 + ... KB for the top screen.
+class UnrealBloomPass : public FullScreenPass {
+public:
+    explicit UnrealBloomPass(float strength = 1, float radius = 0.7f, float threshold = 0.6f);
+    float strength, radius, threshold;
+    Color tint{1, 1, 1};
+    int nMips = 6;
+    void render(Renderer& renderer, RenderTarget* writeBuffer, RenderTarget* readBuffer, float deltaTime) override;
+
+private:
+    struct Mip {
+        Ptr<RenderTarget> rt;
+        float cw, ch;  // image size this mip stands for (pixels)
+    };
+    std::vector<Mip> mips_;
+    Ptr<ShaderMaterial> bright_, down_, up_;
+    int srcW_ = 0, srcH_ = 0, mipCount_ = 0;
+    void ensureMips(int width, int height);
+};
+
 }  // namespace three

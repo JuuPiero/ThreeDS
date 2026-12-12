@@ -318,6 +318,127 @@ void BloomPass::render(Renderer& renderer, RenderTarget* writeBuffer, RenderTarg
     draw(renderer, renderToScreen ? nullptr : writeBuffer);
 }
 
+// ------------------------------------------------------------------------------ UnrealBloomPass
+
+namespace {
+
+// 0.25 / 0.5 / 0.25 of three taps (sum of Texture0..2)
+std::vector<CombinerStage> threeTaps() {
+    CombinerStage b0 = stage(CombinerStage::Modulate, CombinerStage::Texture0, CombinerStage::Constant);
+    b0.constant = Color(0.25f, 0.25f, 0.25f);
+    b0.constantAlpha = 0.25f;
+    CombinerStage b1 = stage(CombinerStage::MultiplyAdd, CombinerStage::Texture1, CombinerStage::Constant, CombinerStage::Previous);
+    b1.constant = Color(0.5f, 0.5f, 0.5f);
+    b1.constantAlpha = 0.5f;
+    CombinerStage b2 = stage(CombinerStage::MultiplyAdd, CombinerStage::Texture2, CombinerStage::Constant, CombinerStage::Previous);
+    b2.constant = Color(0.25f, 0.25f, 0.25f);
+    b2.constantAlpha = 0.25f;
+    return {b0, b1, b2};
+}
+
+}  // namespace
+
+UnrealBloomPass::UnrealBloomPass(float s, float r, float t) : strength(s), radius(r), threshold(t) {
+    bright_ = postMaterial();
+    down_ = postMaterial();
+    down_->combiners = threeTaps();
+    up_ = postMaterial();
+    up_->combiners = threeTaps();
+    // mip = mip * (1 - radius) + tent(lower mip) * radius
+    up_->blending = CustomBlending;
+    up_->blendSrc = ConstantColorFactor;
+    up_->blendDst = OneMinusConstantColorFactor;
+}
+
+void UnrealBloomPass::ensureMips(int w, int h) {
+    int count = std::max(1, std::min(nMips, (int)std::floor(std::log2((float)std::max(w, h) / 2)) - 1));
+    if (w == srcW_ && h == srcH_ && count == mipCount_) return;
+    srcW_ = w;
+    srcH_ = h;
+    mipCount_ = count;
+    mips_.clear();
+    RenderTargetOptions o;
+    o.depthBuffer = false;
+    float cw = (float)w, ch = (float)h;
+    for (int i = 0; i < count; i++) {
+        cw = std::fmax(1.0f, cw / 2);
+        ch = std::fmax(1.0f, ch / 2);
+        Mip m;
+        m.rt = RenderTarget::create(pow2((int)std::ceil(cw)), pow2((int)std::ceil(ch)), o);
+        m.cw = cw;
+        m.ch = ch;
+        mips_.push_back(m);
+    }
+}
+
+void UnrealBloomPass::render(Renderer& renderer, RenderTarget* writeBuffer, RenderTarget* readBuffer, float) {
+    int sw = (int)(readBuffer->viewport.z > 0 ? readBuffer->viewport.z : (float)readBuffer->width);
+    int sh = (int)(readBuffer->viewport.w > 0 ? readBuffer->viewport.w : (float)readBuffer->height);
+    ensureMips(sw, sh);
+    auto sat = [](float v) { return v < 0 ? 0.0f : (v > 1 ? 1.0f : v); };
+    // texel steps of mip i in its own texels that are one image pixel of that mip wide / high
+    // (the image is stretched over the whole power-of-two texture)
+    auto ax = [&](int i) { return mips_[(size_t)i].rt->width / mips_[(size_t)i].cw; };
+    auto ay = [&](int i) { return mips_[(size_t)i].rt->height / mips_[(size_t)i].ch; };
+    auto full = [](const RenderTarget* rt, float dx, float dy) { return Vector4(dx / rt->width, dy / rt->height, 1, 1); };
+
+    // 1. bright pass into mip 0: 3 taps half a source pixel apart (no highlight falls between
+    //    them), then (c - threshold) / (1 - threshold)
+    {
+        const float s = 0.5f;  // composer texels = image pixels
+        std::vector<CombinerStage> st = threeTaps();
+        CombinerStage s3 = stage(CombinerStage::Subtract, CombinerStage::Previous, CombinerStage::Constant);
+        s3.constant = Color(threshold, threshold, threshold);
+        s3.funcAlpha = CombinerStage::Replace;
+        s3.srcAlpha[0] = CombinerStage::Previous;
+        float k = 1.0f / std::fmax(0.05f, 1 - threshold);
+        float sc = k <= 1 ? 1.0f : (k <= 2 ? 2.0f : 4.0f);
+        CombinerStage s4 = stage(CombinerStage::Modulate, CombinerStage::Previous, CombinerStage::Constant);
+        s4.constant = Color(sat(k / sc), sat(k / sc), sat(k / sc));
+        s4.scale = sc;
+        s4.funcAlpha = CombinerStage::Replace;
+        s4.srcAlpha[0] = CombinerStage::Previous;
+        st.push_back(s3);
+        st.push_back(s4);
+        bright_->combiners = st;
+        for (int u = 0; u < 3; u++) bright_->textures[u] = readBuffer->texture;
+        drawQuad(renderer, quad, bright_, {regionOf(readBuffer, -s, -s), regionOf(readBuffer, 0, 0), regionOf(readBuffer, s, s)},
+                 mips_[0].rt.get());
+    }
+    // 2. downsample: mip i -> i + 1, center + one diagonal (the other diagonal on the next level)
+    for (int i = 0; i + 1 < mipCount_; i++) {
+        RenderTarget* src = mips_[(size_t)i].rt.get();
+        float dx = ax(i), dy = (i & 1) ? -ay(i) : ay(i);
+        for (int u = 0; u < 3; u++) down_->textures[u] = src->texture;
+        drawQuad(renderer, quad, down_, {full(src, -dx, -dy), full(src, 0, 0), full(src, dx, dy)}, mips_[(size_t)i + 1].rt.get());
+    }
+    // 3. upsample: mip i = mix(mip i, tent of mip i + 1, radius), smallest first
+    float r = 0.05f + 0.9f * sat(radius);
+    up_->blendColor = Color(r, r, r);
+    up_->blendAlpha = r;
+    for (int i = mipCount_ - 2; i >= 0; i--) {
+        RenderTarget* src = mips_[(size_t)i + 1].rt.get();
+        float dx = ax(i + 1), dy = (i & 1) ? ay(i + 1) : -ay(i + 1);
+        for (int u = 0; u < 3; u++) up_->textures[u] = src->texture;
+        drawQuad(renderer, quad, up_, {full(src, -dx, -dy), full(src, 0, 0), full(src, dx, dy)}, mips_[(size_t)i].rt.get());
+    }
+    // 4. composite: color + mip 0 * strength * tint (one stage scaled by 1 / 2 / 4)
+    float g[3] = {strength * tint.r, strength * tint.g, strength * tint.b};
+    float gm = std::fmax(g[0], std::fmax(g[1], g[2]));
+    float sc = gm <= 1 ? 1.0f : (gm <= 2 ? 2.0f : 4.0f);
+    CombinerStage c0 = stage(CombinerStage::Modulate, CombinerStage::Texture1, CombinerStage::Constant);
+    c0.constant = Color(sat(g[0] / sc), sat(g[1] / sc), sat(g[2] / sc));
+    c0.scale = sc;
+    CombinerStage c1 = stage(CombinerStage::Add, CombinerStage::Previous, CombinerStage::Texture0);
+    c1.funcAlpha = CombinerStage::Replace;
+    c1.srcAlpha[0] = CombinerStage::Texture0;
+    material->combiners = {c0, c1};
+    sampleTarget(0, readBuffer);
+    material->textures[1] = mips_[0].rt->texture;
+    uvTransform_[1] = Vector4(0, 0, 1, 1);
+    draw(renderer, renderToScreen ? nullptr : writeBuffer);
+}
+
 // ------------------------------------------------------------------------------ ColorGradingPass
 
 ColorGradingPass::ColorGradingPass() : curve(256) {

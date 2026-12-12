@@ -118,7 +118,7 @@ Hoặc dùng `examples/common.mk`: Makefile của ứng dụng chỉ cần
 | `new THREE.LOD()` + `addLevel(obj, distance)` | `LOD::create()` + `addLevel(obj, distance, hysteresis)` |
 | `SkeletonUtils.clone(gltf.scene)` | `SkeletonUtils::clone(*gltf.scene)` |
 | `renderer.toneMapping = THREE.ACESFilmicToneMapping`, `toneMappingExposure` | giống hệt (đường cong xấp xỉ bằng 2 tầng combiner, xem dưới) |
-| `new EffectComposer(renderer)` + `RenderPass`, `OutputPass`, `UnrealBloomPass`, `ShaderPass(VignetteShader)` | `EffectComposer composer(renderer)` + `RenderPass`, `OutputPass`, `BloomPass`, `VignettePass`, `CopyPass` (`std::make_shared<...>`) |
+| `new EffectComposer(renderer)` + `RenderPass`, `OutputPass`, `UnrealBloomPass`, `ShaderPass(VignetteShader)` | `EffectComposer composer(renderer)` + `RenderPass`, `OutputPass`, `UnrealBloomPass`, `BloomPass`, `VignettePass`, `CopyPass` (`std::make_shared<...>`) |
 | `scene.fog = new THREE.Fog(c, near, far)` / `FogExp2` | `Fog::create(c, near, far)` / `FogExp2::create(c, density)` |
 | `new THREE.CanvasTexture(canvas)` | `CanvasTexture::create(w, h)` + `getContext()` (`Canvas2D`: `fillRect`, `fillText` font 8×8, `line`, `fillCircle`) |
 
@@ -144,7 +144,7 @@ Hoặc dùng `examples/common.mk`: Makefile của ứng dụng chỉ cần
   `AnimationMixer`, `AnimationAction`, `PropertyBinding`, `PropertyMixer`.
 - **scenes/**: `Scene`, `Fog`, `FogExp2`. **renderers/**: `Renderer`, `RenderTarget`. **extras/**: `Json`,
   `SkeletonUtils`, `RenderUtils` (hàm thuần của renderer). **postprocessing/**: `EffectComposer`, `Pass`,
-  `FullScreenQuad`, `RenderPass`, `CopyPass`, `OutputPass`, `VignettePass`, `BloomPass`.
+  `FullScreenQuad`, `RenderPass`, `CopyPass`, `OutputPass`, `VignettePass`, `UnrealBloomPass`, `BloomPass`.
 
 ## Khác biệt với three.js khi viết bằng C++
 
@@ -336,7 +336,10 @@ color management (`outputColorSpace` chỉ để tương thích).
 
 **Post-processing** (`examples/postprocessing`): `EffectComposer` (hai render target lũy thừa 2 chứa
 ảnh cỡ màn hình), `RenderPass`, `CopyPass`, `OutputPass` (tone mapping), `VignettePass` (công thức
-VignetteShader), `BloomPass` (lọc vùng sáng ở 1/4 kích thước, blur tách 3 điểm, cộng lại), `Pass` /
+VignetteShader), `UnrealBloomPass` (API của three.js: `strength`, `radius`, `threshold`, thêm `tint`, `nMips`: lọc vùng
+sáng ở 1/2 kích thước, chuỗi mip giảm dần tới `nMips` = 6 mức — mỗi lần 3 điểm theo đường chéo, đổi chéo mỗi mức — rồi đi
+ngược lên, mỗi mip trộn tại chỗ `mix(mip, mip nhỏ hơn, radius)` bằng blend màu hằng như scatter của URP; glow rộng và mềm),
+`BloomPass` (bản rẻ: lọc vùng sáng ở 1/4 kích thước, blur tách 3 điểm, cộng lại; glow hẹp), `Pass` /
 `FullScreenQuad` để tự viết pass bằng `ShaderMaterial` + combiner.
 
 **ColorGradingPass** (`examples/color_grading`, mở rộng của ThreeDS): một **đường cong theo từng kênh tính chính xác từng
@@ -469,7 +472,7 @@ Mỗi thư mục trong `examples/` build ra một `.3dsx`; ảnh chụp từ Cit
 | `lines_points` | Hộp `EdgesGeometry` nét đứt, xoắn ốc nét đứt màu theo đỉnh, LineLoop dày, điểm phát sáng có `sizeAttenuation`; màn dưới (trực giao) điểm kích thước pixel, hình vuông và sóng nét đứt. | `screenshots/lines_points.png` |
 | `morph_lod` | Cầu 2 morph target ("spikes", "squash") chạy bằng AnimationMixer, hàng LOD đổi mức theo khoảng cách camera; màn dưới: 3 con cáo `SkeletonUtils::clone` mỗi con một clip. | `screenshots/morph_lod.png` |
 | `color_grading` | ColorGradingPass: đường cong đồng nhất / đảo / posterize / mã hóa sRGB + saturation 0.4 + vignette (đổi mỗi 2 s); màn dưới: ảnh gốc. | `screenshots/color_grading.png`, `screenshots/color_grading_inverted.png` |
-| `postprocessing` | EffectComposer: RenderPass → BloomPass → VignettePass → OutputPass (ACES); màn dưới: trái không / phải có tone mapping trực tiếp. | `screenshots/postprocessing.png` |
+| `postprocessing` | EffectComposer: RenderPass → UnrealBloomPass (A: đổi sang BloomPass) → VignettePass → OutputPass (ACES); màn dưới: trái không / phải có tone mapping trực tiếp. | `screenshots/postprocessing.png` |
 | `instancing_bench` | Đo hiệu năng: 200 / 1000 khối lập phương vẽ bằng Mesh riêng lẻ hoặc InstancedMesh (Static / Palette / Auto), đứng yên hoặc xoay mỗi frame; tự chạy qua mọi trường hợp và ghi dòng `BENCH ...` (thời gian CPU của `render()`). `-DBENCH_SHOT=<n>` giữ một trường hợp (so sánh ảnh), `-DBENCH_SPHERE` dùng hình cầu. | `screenshots/instancing_bench.png` |
 
 Tài nguyên mẫu: `assets/textures` (sinh bằng `tools/mkassets.cpp` + `tex3ds`, không dùng ảnh của
@@ -519,7 +522,7 @@ bên thứ ba), `assets/models` (xem `assets/models/CREDITS.md`: Fox — CC0 / C
   đèn (`shadow.autoUpdate = false` + `needsUpdate` cho cảnh tĩnh); bóng phẳng ép đỉnh trên CPU mỗi
   frame (vertex ring); environment map, tone mapping là tầng combiner (không tốn thêm lệnh vẽ);
   EffectComposer: mỗi pass một lệnh vẽ toàn màn hình, BloomPass 2 + 2×iterations lượt ở 1/4 kích
-  thước, hai render target 512×256 (~1.5 MB VRAM cả depth).
+  thước, UnrealBloomPass 2 × nMips lượt (mip 0 = 1/2 kích thước; màn trên: 6 target ~171 KB VRAM), hai render target 512×256 (~1.5 MB VRAM cả depth).
 - Đo trên máy thật: khi Opengl3DS bật `gl3dsGpuProfile`, `Renderer::render` đặt marker "shadow maps" quanh các lượt
   shadow map và "planar shadows" quanh bóng phẳng (rồi khôi phục tên của người gọi), nên thời gian GPU của chúng
   được tách riêng khỏi phần còn lại của camera.

@@ -1,7 +1,8 @@
 // ThreeDS example: post-processing and tone mapping (three.js EffectComposer, RenderPass,
 // OutputPass, renderer.toneMapping).
-// Top screen: EffectComposer = RenderPass -> BloomPass (bright pass, separable blurs at quarter
-// size, added back) -> VignettePass -> OutputPass (ACES filmic tone mapping, exposure 1.1),
+// Top screen: EffectComposer = RenderPass -> UnrealBloomPass (bright pass at half size, mip chain
+// down and back up, added back; A switches to the cheap BloomPass: quarter size, separable blurs)
+// -> VignettePass -> OutputPass (ACES filmic tone mapping, exposure 1.1),
 // through two 512x256 render targets.
 // Bottom screen: the same scene rendered directly, left half NoToneMapping, right half ACES
 // filmic (the renderer appends the curve's two combiner stages to every material).
@@ -50,7 +51,11 @@ int main() {
     renderer.setScreen(Screen::Top);
     EffectComposer composer(renderer);  // sized for the top screen (400x240 in 512x256 targets)
     composer.addPass(std::make_shared<RenderPass>(scene, camera));
-    composer.addPass(std::make_shared<BloomPass>(0.9f, 0.55f, 2));
+    auto unreal = std::make_shared<UnrealBloomPass>(1.8f, 0.7f, 0.55f);
+    auto cheap = std::make_shared<BloomPass>(0.9f, 0.55f, 2);
+    cheap->enabled = false;
+    composer.addPass(unreal);
+    composer.addPass(cheap);
     composer.addPass(std::make_shared<VignettePass>(1.3f, 0.9f));
     composer.addPass(std::make_shared<OutputPass>());
 
@@ -62,6 +67,10 @@ int main() {
     while (aptMainLoop()) {
         hidScanInput();
         if (hidKeysDown() & KEY_START) break;
+        if (hidKeysDown() & KEY_A) {
+            unreal->enabled = !unreal->enabled;
+            cheap->enabled = !unreal->enabled;
+        }
         float t = clock.getElapsedTime();
         knot->rotation.y = t * 0.5f;
         knot->rotation.x = t * 0.2f;

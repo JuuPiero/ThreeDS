@@ -193,6 +193,12 @@ third_party/                    stb_image.h, font8x8_basic.h
   the region `uv * (vw / W, vh / H)`; passes are ShaderMaterials with the `post` picasso shader
   (uniform `uvTransform[3]`, one uv transform per unit) and CombinerStage programs; FullScreenQuad =
   ortho camera + 2x2 plane rendered with autoClear off.
+  UnrealBloomPass's mips instead fill their whole power-of-two textures (the image stretched in, tap
+  offsets scaled back to square image pixels) so clamp-to-edge sampling never reads texels outside
+  the image; the upsample is a constant-color blend into the mip itself (`CustomBlending`,
+  ConstantColor / OneMinusConstantColor = URP's `mix(high, low, scatter)`), so no extra targets and
+  no combiner stage reads the destination. Combiner programs are at most 6 stages: the bright pass
+  uses 5 (3 taps + threshold + rescale).
 
 ## Gotchas
 - **Real-hardware rule for the picasso shaders** (src/renderers/shaders/*.v.pica; found 2026-12-01 on an
