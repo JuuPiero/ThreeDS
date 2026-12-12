@@ -316,7 +316,8 @@ ngược nhau), một vertex shader picasso của thư viện quay nó theo mode
   bị clear về độ sâu 0 (mọi vật nhận bóng tối hẳn). Chưa chạy trên máy thật.
 - `shadowMap.type = PlanarShadowMap` (mở rộng của ThreeDS, **đã kiểm tra**): vật đổ bóng được ép
   xuống mặt phẳng `shadowMap.plane` (mặc định y = 0) từ mỗi đèn đổ bóng (kể cả PointLight), pha tối
-  với `planarOpacity × shadow.intensity` chỉ ở nơi có vật `receiveShadow` (stencil, không tối hai lần).
+  với `planarOpacity × shadow.intensity` chỉ ở nơi có vật `receiveShadow` (stencil, không tối hai lần;
+  vật nhận bóng dùng `ShaderMaterial` cũng được; không cần depth test: vật vẽ đè lên vật nhận bóng xoá dấu stencil).
   `shadowMap.planarMultiply = true` + `planarColor`: nhân màu nơi có bóng với `planarColor` (ví dụ ambient /
   (ambient + đèn) từng kênh: bóng giữ phần ánh sáng môi trường như shadow map). Chỉ các tam giác quay về
   phía đèn được ép (một lớp cho vật lồi); instance của InstancedMesh gộp chung một danh sách tam giác; vật

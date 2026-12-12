@@ -3456,6 +3456,12 @@ struct Renderer::Impl {
         setAlphaTest(m.alphaTest);
         setPolygonOffset(m.polygonOffset, m.polygonOffsetFactor, m.polygonOffsetUnits);
         setStencil(m);
+        // planar shadows: ShaderMaterial receivers mark the stencil like built-in materials (setMaterial), and
+        // objects drawn over a receiver clear its mark
+        if (planarActive && curObject) {
+            if (curObject->receiveShadow) markPlanarReceiver();
+            else if (!m.stencilWrite) clearPlanarReceiver();
+        }
         setCull(m.side == DoubleSide ? 0 : (m.side == FrontSide ? 1 : 2));
         setFrontFaceCW(det3(mesh.matrixWorld.elements) < 0);
         setFog(fogActive && m.fog);
@@ -3822,11 +3828,13 @@ struct Renderer::Impl {
         sm.transparent = true;
         sm.depthWrite = false;
         sm.side = DoubleSide;
-        sm.polygonOffset = true;
-        // units only: a slope factor makes Opengl3DS expand every triangle on the CPU (~3.5 µs per vertex: a
-        // flattened sphere cost 5 ms); the shadow lies exactly on the plane, so a constant offset is enough
-        sm.polygonOffsetFactor = 0;
-        sm.polygonOffsetUnits = -8;
+        // no depth test: the stencil mark already means "a receiver's pixel that nothing was drawn over" (receivers
+        // mark only where they pass the depth test, anything drawn over them clears the mark). A depth test against
+        // the plane z-fought: a frame mixing GLSL (Z-buffer) and fixed-function (W-buffer) draws makes Opengl3DS
+        // use the Z-buffer for everything, whose 24-bit float depth near 1 is ~128 units per step — the old
+        // polygon offset of -8 units left a GLSL ground's shadows full of holes
+        sm.depthTest = false;
+        sm.polygonOffset = false;
         sm.stencilWrite = true;
         sm.stencilFunc = EqualStencilFunc;
         sm.stencilRef = 0x80;
@@ -3958,11 +3966,13 @@ struct Renderer::Impl {
                     const float c00 = wm[5] * wm[10] - wm[9] * wm[6], c01 = wm[8] * wm[6] - wm[4] * wm[10], c02 = wm[4] * wm[9] - wm[8] * wm[5];
                     const float c10 = wm[9] * wm[2] - wm[1] * wm[10], c11 = wm[0] * wm[10] - wm[8] * wm[2], c12 = wm[8] * wm[1] - wm[0] * wm[9];
                     const float c20 = wm[1] * wm[6] - wm[5] * wm[2], c21 = wm[4] * wm[2] - wm[0] * wm[6], c22 = wm[0] * wm[5] - wm[4] * wm[1];
-                    // (cij = cofactor of the element at row i, column j; world normal_i = sum_j cij n_j)
+                    // (cij = the adjugate: cofactor of the element at row j, column i; world normal_i = sum_j cji n_j,
+                    // so (cof^T v)_i = sum_j cij v_j. It used the transpose before: right only for symmetric world
+                    // matrices (no rotation) — rotated casters lost light-facing triangles: holes in their shadows)
                     auto cofT = [&](float x, float y, float z, float* o) {
-                        o[0] = c00 * x + c10 * y + c20 * z;
-                        o[1] = c01 * x + c11 * y + c21 * z;
-                        o[2] = c02 * x + c12 * y + c22 * z;
+                        o[0] = c00 * x + c01 * y + c02 * z;
+                        o[1] = c10 * x + c11 * y + c12 * z;
+                        o[2] = c20 * x + c21 * y + c22 * z;
                     };
                     float lo[4] = {0, 0, 0, L.w};
                     if (L.w == 0) cofT(L.x, L.y, L.z, lo);
