@@ -336,6 +336,7 @@ struct ShaderProgram {
     bool glsl = false;     // GLSL program: gl_Position in GL clip space (Opengl3DS applies the clip fix)
     GLint uProj = -1, uMV = -1, uModel = -1, uView = -1, uNormal = -1, uCamPos = -1, uOrtho = -1;
     GLint aPos = -1, aNormal = -1, aUv = -1, aUv1 = -1, aColor = -1, aSkinIndex = -1, aSkinWeight = -1;
+    GLint aTanQ = -1, uMVQ = -1;   // "tangentQuat" (per-vertex tangent frame), "modelViewQuaternion"
     std::map<std::string, GLint> uniforms;
     ~ShaderProgram() {
         if (program) glDeleteProgram(program);
@@ -3321,6 +3322,8 @@ struct Renderer::Impl {
         sp->aColor = glGetAttribLocation(p, "color");
         sp->aSkinIndex = glGetAttribLocation(p, "skinIndex");
         sp->aSkinWeight = glGetAttribLocation(p, "skinWeight");
+        sp->aTanQ = glGetAttribLocation(p, "tangentQuat");
+        sp->uMVQ = glGetUniformLocation(p, "modelViewQuaternion");
         sp->ok = true;
         return sp.get();
     }
@@ -3376,6 +3379,70 @@ struct Renderer::Impl {
         bumpState = -2;
         glLightingBumpMap3DS(GL_NORMAL_MAP, m.colorCurveUnit, GL_FALSE);
         bumpState = -3;  // not a value setBumpUnit uses: the next call re-applies its state
+    }
+
+    // Tangent-frame copy of a geometry for ShaderMaterials reading attribute "tangentQuat" (GLSL
+    // normal maps: gl3ds_EyeQuaternion = modelViewQuaternion * tangentQuat): the vertices of
+    // buildTbnVertices (duplicated where the corners of a triangle disagree in quaternion sign) with
+    // every attribute gathered from their source vertex; same triangle order, so draw ranges hold.
+    struct ShaderTbn {
+        uint32_t geometry = ~0u, pos = ~0u, nrm = ~0u, uv = ~0u, tan = ~0u, uv1 = ~0u, col = ~0u;
+        bool ok = false;
+        Ptr<BufferGeometry> geo;
+        Ptr<BufferAttribute> quat;
+    };
+    ShaderTbn* shaderTbn(BufferGeometry& g) {
+        if (!g.position || !g.normal || !g.uv) return nullptr;
+        if (!g.tangent) g.computeTangents();
+        if (!g.tangent) return nullptr;
+        auto st = std::static_pointer_cast<ShaderTbn>(g.shaderTbn_);
+        if (!st) {
+            st = std::make_shared<ShaderTbn>();
+            g.shaderTbn_ = st;
+        }
+        uint32_t uv1 = g.uv1 ? g.uv1->version() : 0, col = g.color ? g.color->version() : 0;
+        if (st->geometry != g.version || st->pos != g.position->version() || st->nrm != g.normal->version() || st->uv != g.uv->version() ||
+            st->tan != g.tangent->version() || st->uv1 != uv1 || st->col != col) {
+            st->geometry = g.version;
+            st->pos = g.position->version();
+            st->nrm = g.normal->version();
+            st->uv = g.uv->version();
+            st->tan = g.tangent->version();
+            st->uv1 = uv1;
+            st->col = col;
+            RenderUtils::TbnVertices tv;
+            st->ok = RenderUtils::buildTbnVertices(g, false, tv);
+            st->geo.reset();
+            st->quat.reset();
+            if (st->ok) {
+                const int n = tv.vertexCount, k = tv.stride;
+                std::vector<float> pos((size_t)n * 3), uv((size_t)n * 2), q((size_t)n * 4);
+                for (int i = 0; i < n; i++) {
+                    const float* d = &tv.data[(size_t)i * (size_t)k];
+                    for (int c = 0; c < 3; c++) pos[(size_t)i * 3 + c] = d[c];
+                    for (int c = 0; c < 2; c++) uv[(size_t)i * 2 + c] = d[3 + c];
+                    for (int c = 0; c < 4; c++) q[(size_t)i * 4 + c] = d[5 + c];
+                }
+                auto gather = [&](const BufferAttribute* a) {
+                    std::vector<float> v((size_t)n * (size_t)a->itemSize);
+                    for (int i = 0; i < n; i++) {
+                        int s = tv.source[(size_t)i];
+                        for (int c = 0; c < a->itemSize; c++) v[(size_t)i * (size_t)a->itemSize + (size_t)c] = a->getComponent(s, c);
+                    }
+                    return std::make_shared<Float32BufferAttribute>(v, a->itemSize);  // getComponent gives normalized values
+                };
+                auto geo = BufferGeometry::create();
+                geo->setAttribute("position", std::make_shared<Float32BufferAttribute>(pos, 3));
+                geo->setAttribute("normal", gather(g.normal));
+                geo->setAttribute("uv", std::make_shared<Float32BufferAttribute>(uv, 2));
+                if (g.uv1) geo->setAttribute("uv1", gather(g.uv1));
+                if (g.color) geo->setAttribute("color", gather(g.color));
+                geo->setIndex(std::make_shared<Uint16BufferAttribute>(tv.index, 1));
+                st->geo = geo;
+                st->quat = std::make_shared<Float32BufferAttribute>(q, 4);
+            }
+        }
+        return st->ok ? st.get() : nullptr;
     }
 
     void drawShaderMesh(Mesh& mesh, ShaderMaterial& m, int start, int count, const Camera& cam) {
@@ -3441,6 +3508,13 @@ struct Renderer::Impl {
             glUniform3f(sp->uCamPos, cp.x, cp.y, cp.z);
         }
         if (sp->uOrtho >= 0) glUniform1i(sp->uOrtho, cam.projectionMatrix.elements[11] == 0 ? 1 : 0);
+        if (sp->uMVQ >= 0) {
+            Matrix4 rot;
+            rot.extractRotation(mesh.modelViewMatrix);
+            Quaternion a;
+            a.setFromRotationMatrix(rot);
+            glUniform4f(sp->uMVQ, a.x, a.y, a.z, a.w);
+        }
         // sampler uniforms holding textures take the units after material.textures[]
         int nextUnit = 0;
         for (int u = 0; u < 3; u++)
@@ -3513,8 +3587,18 @@ struct Renderer::Impl {
             }
         }
         applyTev(p);
-        // attributes by name
-        BufferGeometry& g = *mesh.geometry;
+        // attributes by name; programs reading "tangentQuat" draw the tangent-frame copy of the
+        // geometry (static meshes only: skinned / morphed ones get (0, 0, 0, 0) = no frame)
+        BufferGeometry* gp = mesh.geometry.get();
+        BufferAttribute* tanQ = nullptr;
+        if (sp->aTanQ >= 0 && !mesh.isSkinnedMesh() && mesh.morphedPositions.empty()) {
+            if (ShaderTbn* st = shaderTbn(*gp)) {
+                gp = st->geo.get();
+                tanQ = st->quat.get();
+                gp->drawRange = mesh.geometry->drawRange;
+            }
+        }
+        BufferGeometry& g = *gp;
         auto attrib = [&](GLint loc, BufferAttribute* a, bool color) {
             if (loc < 0) return;
             if (!a) {
@@ -3532,6 +3616,10 @@ struct Renderer::Impl {
         attrib(sp->aColor, g.color, true);
         attrib(sp->aSkinIndex, g.skinIndex, false);
         attrib(sp->aSkinWeight, g.skinWeight, false);
+        if (sp->aTanQ >= 0) {
+            attrib(sp->aTanQ, tanQ, false);
+            if (!tanQ) glVertexAttrib4f((GLuint)sp->aTanQ, 0, 0, 0, 0);
+        }
         (void)texCount;
         int total = g.index ? g.index->count : g.position->count;
         int s = std::max(start, g.drawRange.start);

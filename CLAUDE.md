@@ -118,6 +118,12 @@ third_party/                    stb_image.h, font8x8_basic.h
   bounds tracked. Called from projectObject for visible meshes when `skeleton->frame` changed;
   `skeleton->update()` once per renderer frame (`renderFrame_` vs Impl::frameId, bumped by swapBuffers)
   so stereo / two-screen renders skin once. Culling uses the last skinned bounds (x1.25).
+- ShaderMaterial normal maps: programs with the attribute `tangentQuat` get `modelViewQuaternion` (vec4 from the
+  modelView rotation) and draw the geometry's tangent-frame copy (`shaderTbn`, cached on the geometry in
+  `shaderTbn_` by geometry / position / normal / uv / uv1 / tangent / color versions: vertices split where the bitangent sign
+  differs, the other attributes gathered as Float32, same triangle order); skinned / morphed meshes bind the
+  constant (0, 0, 0, 0) (the shader falls back to the normal quaternion). Opengl3DS turns `gl3ds_EyeQuaternion` +
+  `gl3ds_Normal` into the PICA bump mode (its CLAUDE.md, GLSL normal maps).
 - **ShaderMaterial**: GLSL `vertexShader` + `fragmentShader` strings (GLSL ES 1.00 / 3.00, compiled by
   Opengl3DS: VS → PICA code, FS → TEV) are used when `vertexShaderBinary` (picasso, with `combiners`)
   is empty. The renderer first builds the final texts with `ShaderLib::buildSources` (three.js

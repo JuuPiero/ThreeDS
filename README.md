@@ -207,6 +207,12 @@ Custom + `blendSrc/Dst/Equation`), `premultipliedAlpha`, `vertexColors`, `fog`, 
   - `defines` (`#define TÊN giá_trị`), `glslVersion = "300 es"` (hoặc dòng `#version` trong nguồn),
     uniform kiểu texture (`uniforms["map"] = texture`, gắn vào unit trống; `samplerCube` vào unit 0),
     `bool`; `lights = true` dùng vật liệu trắng + uniform `shininess`.
+  - **Normal map** (`#extension GL_3DS_fragment_lighting`): khai báo `attribute vec4 tangentQuat;` +
+    `uniform vec4 modelViewQuaternion;` rồi ghi `gl3ds_EyeQuaternion = qmul(modelViewQuaternion, tangentQuat)` trong
+    vertex shader và `gl3ds_Normal = texture2D(map, uv).xyz * 2.0 - 1.0;` trong fragment shader. ThreeDS tính
+    `tangentQuat` (quaternion của khung tiếp tuyến, theo `computeTangents`) cho mỗi đỉnh của một bản sao hình học
+    (đỉnh tách khi dấu bitangent khác nhau); mesh skinned / morph nhận (0, 0, 0, 0) — shader nên lùi về quaternion
+    của pháp tuyến khi `dot(tangentQuat, tangentQuat) < 0.5`.
   - **Biên dịch sẵn lúc build**: đặt `source/shaders/<tên>.vert` + `<tên>.frag` (ShaderMaterial) hoặc
     `<tên>.raw.vert` + `<tên>.raw.frag` (RawShaderMaterial) trong ví dụ: `examples/common.mk` chạy
     `tools/bin/threeds-glsl` (dựng văn bản cuối cùng giống hệt renderer: prefix + chunk) rồi
