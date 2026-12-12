@@ -115,7 +115,10 @@ third_party/                    stb_image.h, font8x8_basic.h
   directly when the bind matrix is the identity (Pia StressFox50: matrix work 4.6 → 1.2 ms of the render). Culling: per-bone bind-pose spheres moved by skin_b. Code that needs CPU
   positions of a SkinnedMesh must call `prepareSkinning` itself (shadow-map casters, point / spot planar
   shadows and override materials do); directional planar shadows draw GPU casters with the skin shader and
-  pre = view * S / S[15] (affine).
+  pre = view * S / S[15] (affine). Measured and rejected (2026-12-12, StressFox50 on Citra, 26.4 ms): drawing each
+  caster's planar shadow right after its own draw (bones reused through proj * view * S * view^-1) was 31.6 ms —
+  switching material / lighting / texenv / stencil per draw costs more than the bone math saved; even skipping
+  the shadow pass's bone math entirely saves only ~0.4 ms (the ~55 µs GL / citro3d cost per draw dominates).
 - **Skinning on the CPU** (`SkinnedMesh::updateSkinning`): per bone a 3x4 M = bindMatrixInverse * boneMatrix
   * bindMatrix, per vertex a weighted sum of up to 4 (zero weights skipped), positions + normals,
   bounds tracked. Called from projectObject for visible meshes when `skeleton->frame` changed;
