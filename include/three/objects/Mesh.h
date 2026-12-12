@@ -172,6 +172,9 @@ public:
     std::vector<float> boneMatrices;  // 16 floats per bone: bone.matrixWorld * boneInverse
     uint32_t frame = 0;               // incremented by update()
     uint32_t renderFrame_ = 0xFFFFFFFFu;  // renderer frame of the last update (renderer-managed)
+    // unique stamp of boneInverses, renewed by init() / calculateInverses(): code that edits boneInverses
+    // directly must call touchInverses() (the GPU skinning caches boneInverse * bindMatrix per mesh)
+    uint32_t inversesVersion = 0;
 
     Skeleton() = default;
     explicit Skeleton(std::vector<Ptr<Bone>> bones_, std::vector<Matrix4> boneInverses_ = {});
@@ -180,6 +183,7 @@ public:
     }
     void init();
     void calculateInverses();
+    void touchInverses();
     void pose();
     void update();
     Bone* getBoneByName(const std::string& name) const;
@@ -206,10 +210,13 @@ public:
     std::vector<float> skinnedPositions; // xyz per vertex (object space)
     std::vector<float> skinnedNormals;
     // renderer-managed (GPU skinning): bindMatrixInverse * boneMatrix * bindMatrix per bone (16 floats,
-    // column-major) for skeleton frame gpuSkinFrame_ (empty while bindMatrix is the identity: boneMatrices is used)
+    // column-major) for renderer frame gpuSkinFrame_, then boneInverse * bindMatrix per bone (skeleton
+    // boneInverses stamp gpuSkinInverses_) and the bindMatrix they were made with (empty while bindMatrix is
+    // the identity: the skeleton's boneMatrices are used)
     std::vector<float> gpuSkin_;
     uint32_t skinnedFrame = 0xFFFFFFFFu;
     uint32_t gpuSkinFrame_ = 0xFFFFFFFFu;
+    uint32_t gpuSkinInverses_ = 0;
     Box3 skinnedBounds;                  // bounds of the last skinned positions
     // Opt in when source attributes are immutable or edits mark needsUpdate, and morph buffers
     // are managed by applyMorphTargets(). The renderer can then reuse skinning across frames.

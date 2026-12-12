@@ -153,7 +153,9 @@ Hoặc dùng `examples/common.mk`: Makefile của ứng dụng chỉ cần
 - **`rotation` và `quaternion`** là trường thường (C++ không có callback khi gán): chúng được đồng
   bộ trong `updateMatrix()` (cái nào đổi từ lần trước thì thắng; đổi cả hai thì quaternion thắng).
   Các hàm `rotateX`, `lookAt`, `setRotationFrom*`... đồng bộ ngay. Gọi `syncRotation()` nếu cần
-  đọc giá trị kia ngay sau khi gán trực tiếp.
+  đọc giá trị kia ngay sau khi gán trực tiếp. Đặt `rotationAutoUpdate = false` cho đối tượng chỉ được điều
+  khiển bằng quaternion (xương có animation) mà không ai đọc `rotation`: bỏ phép đổi quaternion → Euler
+  (asin + 2 atan2) mỗi lần đổi; gán `rotation` vẫn có tác dụng.
 - **Ma trận có dirty flag**: ma trận cục bộ chỉ tính lại khi position/rotation/scale đổi,
   `matrixWorld` chỉ khi ma trận cục bộ hoặc cha đổi (`matrixWorldVersion` đếm số lần đổi).
 - **Tải đồng bộ**: không có luồng trên 3DS; `load()` trả về kết quả và gọi `onLoad` ngay.
@@ -447,6 +449,8 @@ Biến đổi lại một khối 24 đỉnh trên CPU tốn ~12 µs (đọc / gh
   target đang dùng, normal map / bump map, `lightMap` / `aoMap` (uv1), material ShaderMaterial / wireframe /
   MeshNormalMaterial, khi vẽ shadow map, và khi bóng phẳng của đèn point / spot cần đỉnh trên CPU (bóng phẳng
   của đèn hướng thì vẽ bằng shader). Đo trong Citra (Pia, 50 con cáo Fox.glb 1728 đỉnh): CPU 4,6 fps → GPU 19,9 fps.
+  Ma trận skin được tính thẳng từ `matrixWorld` của xương mỗi frame (không qua `Skeleton::update`);
+  nếu sửa trực tiếp `skeleton.boneInverses` thì gọi `skeleton.touchInverses()`.
 - **Nén vertex** (`renderer.vertexCompression = true`, mặc định): mesh tĩnh (attribute `StaticDrawUsage`) vẽ bằng
   pipeline cố định dùng bản lượng tử hoá trên GPU — position int16 (scale đồng nhất + offset gộp vào modelview),
   normal int8 (PICA tự chuẩn hoá), uv int16 (scale + offset gộp vào texture matrix): 32 → 15 byte mỗi đỉnh, ít RAM

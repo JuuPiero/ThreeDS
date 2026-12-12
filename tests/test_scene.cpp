@@ -60,6 +60,27 @@ TEST(object3d_matrices) {
     CHECK_NEAR(parent->rotation.y, 0, 1e-5);
 }
 
+TEST(object3d_rotation_auto_update_off) {
+    // animated bones: quaternion changes leave `rotation` alone, the matrix still follows the quaternion
+    auto o = Object3D::create();
+    o->rotationAutoUpdate = false;
+    o->rotation.set(0.25f, 0, 0);
+    o->updateMatrix();
+    CHECK_NEAR(o->quaternion.x, std::sin(0.125f), 1e-5);
+    o->quaternion.setFromAxisAngle(Vector3(0, 1, 0), 0.5f);
+    o->updateMatrix();
+    CHECK_NEAR(o->rotation.x, 0.25, 1e-6);  // not synced
+    CHECK_NEAR(o->rotation.y, 0, 1e-6);
+    CHECK_NEAR(o->matrix.elements[8], std::sin(0.5f), 1e-5);  // the quaternion's rotation about y
+    // writing `rotation` still applies (it wins over the unchanged quaternion)
+    o->rotation.set(0, 0, 0.75f);
+    o->updateMatrix();
+    CHECK_NEAR(o->quaternion.z, std::sin(0.375f), 1e-5);
+    CHECK_NEAR(o->matrix.elements[1], std::sin(0.75f), 1e-5);
+    // clones keep the flag
+    CHECK(!o->clone()->rotationAutoUpdate);
+}
+
 TEST(object3d_lookat_attach) {
     auto o = Object3D::create();
     o->position.set(0, 0, 0);

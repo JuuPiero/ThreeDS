@@ -29,6 +29,13 @@ void Skeleton::init() {
     } else if (boneInverses.size() != bones.size()) {
         boneInverses.assign(bones.size(), Matrix4());
     }
+    touchInverses();
+}
+
+void Skeleton::touchInverses() {
+    static uint32_t stamps = 0;
+    if (++stamps == 0) stamps = 1;  // 0 = never cached
+    inversesVersion = stamps;
 }
 
 void Skeleton::calculateInverses() {
@@ -37,6 +44,7 @@ void Skeleton::calculateInverses() {
         if (bones[i]) boneInverses[i].copy(bones[i]->matrixWorld).invert();
         else boneInverses[i].identity();
     }
+    touchInverses();
 }
 
 void Skeleton::pose() {

@@ -7,7 +7,10 @@
 //  - `rotation` (Euler) and `quaternion` are plain fields (no change callbacks in C++). They are
 //    reconciled by updateMatrix() / syncRotation(): whichever changed since the last sync wins
 //    (both changed: the quaternion wins). Methods (rotateX, lookAt, setRotationFrom*...) keep
-//    both in sync immediately.
+//    both in sync immediately. rotationAutoUpdate = false skips the quaternion → Euler update (asin + 2
+//    atan2 per changed object: half the cost of updateMatrixWorld for animated skeletons) — for objects
+//    driven by their quaternion (animated bones) whose `rotation` nobody reads; writing `rotation` still
+//    applies.
 //  - The local matrix is recomposed only when position / rotation / scale changed (dirty check),
 //    and matrixWorld only when the local matrix or a parent changed (matrixWorldVersion counts
 //    changes).
@@ -209,7 +212,18 @@ protected:
     virtual void onMatrixWorldChanged() {}
 
 private:
-    Euler rotSync_;
+    float rotSyncX_ = 0, rotSyncY_ = 0, rotSyncZ_ = 0;  // `rotation` at the last sync (an Euler's fields:
+    EulerOrder rotSyncOrder_ = EulerOrder::XYZ;          // the flag below takes its padding)
+
+public:
+    // false: quaternion changes no longer update `rotation` (see the header comment)
+    bool rotationAutoUpdate = true;
+
+private:
+    bool rotSynced() const {
+        return rotation.x == rotSyncX_ && rotation.y == rotSyncY_ && rotation.z == rotSyncZ_ && rotation.order == rotSyncOrder_;
+    }
+    void markRotSynced() { rotSyncX_ = rotation.x, rotSyncY_ = rotation.y, rotSyncZ_ = rotation.z, rotSyncOrder_ = rotation.order; }
     Quaternion quatSync_;
     Vector3 posCache_{NAN, NAN, NAN};
     Quaternion quatCache_;

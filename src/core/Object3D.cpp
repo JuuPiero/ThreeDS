@@ -43,14 +43,14 @@ const std::string& Object3D::getUUID() {
 // ------------------------------------------------------------------------------- transforms
 
 void Object3D::syncRotation() {
-    bool rotChanged = !rotation.equals(rotSync_);
+    bool rotChanged = !rotSynced();
     bool quatChanged = !quaternion.equals(quatSync_);
     if (quatChanged) {
-        rotation.setFromQuaternion(quaternion, rotation.order);
+        if (rotationAutoUpdate) rotation.setFromQuaternion(quaternion, rotation.order);
     } else if (rotChanged) {
         quaternion.setFromEuler(rotation);
     }
-    rotSync_ = rotation;
+    markRotSynced();
     quatSync_ = quaternion;
 }
 
@@ -59,7 +59,7 @@ Object3D& Object3D::applyMatrix4(const Matrix4& m) {
     matrix.premultiply(m);
     matrix.decompose(position, quaternion, scale);
     rotation.setFromQuaternion(quaternion, rotation.order);
-    rotSync_ = rotation;
+    markRotSynced();
     quatSync_ = quaternion;
     return *this;
 }
@@ -81,7 +81,7 @@ Object3D& Object3D::setRotationFromAxisAngle(const Vector3& axis, float angle) {
 Object3D& Object3D::setRotationFromEuler(const Euler& e) {
     rotation = e;
     quaternion.setFromEuler(e);
-    rotSync_ = rotation;
+    markRotSynced();
     quatSync_ = quaternion;
     return *this;
 }
@@ -312,7 +312,8 @@ void Object3D::copyFrom(const Object3D& s, bool recursive) {
     rotation = s.rotation;
     quaternion = s.quaternion;
     scale = s.scale;
-    rotSync_ = s.rotSync_;
+    rotSyncX_ = s.rotSyncX_, rotSyncY_ = s.rotSyncY_, rotSyncZ_ = s.rotSyncZ_, rotSyncOrder_ = s.rotSyncOrder_;
+    rotationAutoUpdate = s.rotationAutoUpdate;
     quatSync_ = s.quatSync_;
     matrix = s.matrix;
     matrixWorld = s.matrixWorld;

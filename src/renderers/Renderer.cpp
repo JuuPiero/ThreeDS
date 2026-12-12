@@ -2064,7 +2064,6 @@ struct Renderer::Impl {
                 if (o.isSkinnedMesh()) {
                     SkinnedMesh& sm = static_cast<SkinnedMesh&>(o);
                     gskin = gpuSkin(sm);
-                    if (gskin) updateSkeleton(*sm.skeleton);
                 }
                 if (o.frustumCulled) {
                     if (gskin) {
@@ -4130,7 +4129,6 @@ struct Renderer::Impl {
                 flat.multiplyScalar(1.0f / (std::fabs(S.elements[15]) < 1e-6f ? 1e-6f : S.elements[15]));
                 pre.multiplyMatrices(cam.matrixWorldInverse, flat);
                 for (SkinnedMesh* skm : planarGpu) {
-                    updateSkeleton(*skm->skeleton);
                     if (SkinGpu* gs = gpuSkin(*skm)) drawSkinnedGpu(*skm, *gs, 0, -1, cam, pre, false);
                 }
                 planarGpu.clear();
@@ -4536,6 +4534,9 @@ struct Renderer::Impl {
         GLuint program = 0, vs = 0;
         GLint uProj = -1, uTm0 = -1, uTm1 = -1, uTm2 = -1, uSel = -1, uBones = -1;
         GLint aPos = -1, aNrm = -1, aUv = -1, aColor = -1, aIdx = -1, aWgt = -1;
+        // per-draw constants last sent (projection, unit transforms, selector): sent again only when they change
+        float proj[16], tm[3][16], sel[4];
+        bool sent = false;
     } skinp;
     struct SkinGpu {
         uint32_t geometry = ~0u, pos = ~0u, nrm = ~0u, uv = ~0u, col = ~0u, si = ~0u, sw = ~0u, idx = ~0u;
@@ -4652,29 +4653,76 @@ struct Renderer::Impl {
             sk.renderFrame_ = frameId;
         }
     }
-    // Skinning matrices bindMatrixInverse * boneMatrix * bindMatrix of the current pose (16 floats per bone),
-    // once per skeleton update; the bone matrices themselves while bindMatrix is the identity. Null when the
-    // skeleton has no matrices.
+    // bit-for-bit equality of n floats (word compares: newlib's memcmp goes byte by byte)
+    static bool sameFloats(const float* a, const float* b, int n) {
+        uint32_t diff = 0;
+        for (int i = 0; i < n; i++) {
+            uint32_t x, y;
+            std::memcpy(&x, a + i, 4);
+            std::memcpy(&y, b + i, 4);
+            diff |= x ^ y;
+        }
+        return diff == 0;
+    }
+    // r = a * b for affine column-major 4x4 matrices (bottom rows 0 0 0 1: bone, bind and world matrices;
+    // r must not alias a or b): 36 multiplications instead of Matrix4::multiplyMatrices' 64
+    static void mul4(const float* ae, const float* be, float* r) {
+        for (int c = 0; c < 3; c++) {
+            const float b0 = be[c * 4], b1 = be[c * 4 + 1], b2 = be[c * 4 + 2];
+            r[c * 4 + 0] = ae[0] * b0 + ae[4] * b1 + ae[8] * b2;
+            r[c * 4 + 1] = ae[1] * b0 + ae[5] * b1 + ae[9] * b2;
+            r[c * 4 + 2] = ae[2] * b0 + ae[6] * b1 + ae[10] * b2;
+            r[c * 4 + 3] = 0;
+        }
+        const float b0 = be[12], b1 = be[13], b2 = be[14];
+        r[12] = ae[0] * b0 + ae[4] * b1 + ae[8] * b2 + ae[12];
+        r[13] = ae[1] * b0 + ae[5] * b1 + ae[9] * b2 + ae[13];
+        r[14] = ae[2] * b0 + ae[6] * b1 + ae[10] * b2 + ae[14];
+        r[15] = 1;
+    }
+    // Skinning matrices bindMatrixInverse * bone.matrixWorld * boneInverse * bindMatrix of the current pose
+    // (16 floats per bone), once per renderer frame; the skeleton's boneMatrices (Skeleton::update) while
+    // bindMatrix is the identity. Otherwise made straight from the bones' world matrices with boneInverse *
+    // bindMatrix cached per mesh: two multiplies per bone and no Skeleton::update (it was three multiplies
+    // and two copies — 4.6 of 22 ms rendering 50 skinned foxes). Null when the skeleton has no matrices.
     const float* gpuSkinMatrices(SkinnedMesh& sm) {
-        const Skeleton& sk = *sm.skeleton;
-        int nb = (int)sk.bones.size();
-        if ((int)sk.boneMatrices.size() < nb * 16) return nullptr;
+        Skeleton& sk = *sm.skeleton;
+        const int nb = (int)sk.bones.size();
         static const Matrix4 identity;
         if (std::memcmp(sm.bindMatrix.elements, identity.elements, 64) == 0 &&
             std::memcmp(sm.bindMatrixInverse.elements, identity.elements, 64) == 0) {
+            if ((int)sk.boneMatrices.size() < nb * 16) return nullptr;
             sm.gpuSkin_.clear();
+            updateSkeleton(sk);
             return sk.boneMatrices.data();
         }
-        if (sm.gpuSkinFrame_ != sk.frame || (int)sm.gpuSkin_.size() != nb * 16) {
-            sm.gpuSkin_.resize((size_t)nb * 16);
-            Matrix4 bone, m;
-            for (int b = 0; b < nb; b++) {
-                bone.fromArray(sk.boneMatrices.data(), b * 16);
-                m.multiplyMatrices(sm.bindMatrixInverse, bone).multiply(sm.bindMatrix);
-                std::memcpy(&sm.gpuSkin_[(size_t)b * 16], m.elements, 64);
-            }
-            sm.gpuSkinFrame_ = sk.frame;
+        if ((int)sk.boneInverses.size() < nb) return nullptr;
+        // [0, n): skin matrices, [n, 2n): boneInverse * bindMatrix, [2n, 2n + 16): that bindMatrix
+        const size_t n = (size_t)nb * 16;
+        const bool sized = sm.gpuSkin_.size() == n * 2 + 16;
+        if (sized && sm.gpuSkinFrame_ == frameId) return sm.gpuSkin_.data();
+        if (!sized) sm.gpuSkin_.resize(n * 2 + 16);
+        float* out = sm.gpuSkin_.data();
+        float* bind = out + n;
+        float* bindCopy = out + n * 2;
+        if (!sized || sm.gpuSkinInverses_ != sk.inversesVersion || std::memcmp(bindCopy, sm.bindMatrix.elements, 64) != 0) {
+            std::memcpy(bindCopy, sm.bindMatrix.elements, 64);
+            for (int b = 0; b < nb; b++) mul4(sk.boneInverses[(size_t)b].elements, bindCopy, bind + (size_t)b * 16);
+            sm.gpuSkinInverses_ = sk.inversesVersion;
         }
+        const float* bi = sm.bindMatrixInverse.elements;
+        float t[16];
+        for (int b = 0; b < nb; b++, out += 16, bind += 16) {
+            const Bone* bone = sk.bones[(size_t)b].get();
+            if (bone) {
+                mul4(bi, bone->matrixWorld.elements, t);
+                mul4(t, bind, out);
+            } else {
+                mul4(bi, bindCopy, out);  // Skeleton::update: identity for a missing bone
+            }
+        }
+        sm.gpuSkinFrame_ = frameId;
+        sk.frame++;  // the pose may have moved without Skeleton::update: CPU-skinned positions are stale
         return sm.gpuSkin_.data();
     }
     // Mesh-space bounding sphere of a GPU-skinned mesh's pose (projectObject culling).
@@ -4695,13 +4743,21 @@ struct Renderer::Impl {
         float pm[16];
         std::memcpy(pm, cam.projectionMatrix.elements, sizeof(pm));
         gl3dsFixProjection(pm);
-        uniformRows(skinp.uProj, pm, 4);
+        if (!skinp.sent || !sameFloats(pm, skinp.proj, 16)) {
+            uniformRows(skinp.uProj, pm, 4);
+            std::memcpy(skinp.proj, pm, sizeof(pm));
+        }
         float tm[3][16], sel[4];
         unitTransforms(tm, sel);
-        uniformRows(skinp.uTm0, tm[0], 3);
-        uniformRows(skinp.uTm1, tm[1], 2);
-        uniformRows(skinp.uTm2, tm[2], 2);
-        if (skinp.uSel >= 0) glUniform4fv(skinp.uSel, 1, sel);
+        if (!skinp.sent || !sameFloats(tm[0], skinp.tm[0], 48) || !sameFloats(sel, skinp.sel, 4)) {
+            uniformRows(skinp.uTm0, tm[0], 3);
+            uniformRows(skinp.uTm1, tm[1], 2);
+            uniformRows(skinp.uTm2, tm[2], 2);
+            if (skinp.uSel >= 0) glUniform4fv(skinp.uSel, 1, sel);
+            std::memcpy(skinp.tm, tm, sizeof(tm));
+            std::memcpy(skinp.sel, sel, sizeof(sel));
+        }
+        skinp.sent = true;
         const float* skin = gpuSkinMatrices(sm);
         if (!skin) return;
         Matrix4 A;

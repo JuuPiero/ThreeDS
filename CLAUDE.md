@@ -108,8 +108,11 @@ third_party/                    stb_image.h, font8x8_basic.h
   255 (ubyte, sum 255); same outputs as lit_inst. Geometries are split into partitions of <= 26 bones in triangle
   order (RenderUtils::buildSkinPartitions, host-tested against updateSkinning; cache = BufferGeometry::skinData_),
   so any group / draw range = intersection with each partition's index range. skin_b = bindMatrixInverse *
-  boneMatrix * bindMatrix is cached on the mesh per skeleton frame (`gpuSkin_`; boneMatrices directly when the
-  bind matrix is the identity). Culling: per-bone bind-pose spheres moved by skin_b. Code that needs CPU
+  bone.matrixWorld * (boneInverse * bindMatrix) is made once per renderer frame straight from the bones (affine
+  products, the bracket cached per mesh in `gpuSkin_` keyed by `Skeleton::inversesVersion` + a copy of the
+  bind matrix): GPU-skinned meshes no longer run `Skeleton::update` (it bumps `sk.frame` so CPU-skinned
+  positions go stale), and code that edits `boneInverses` directly must call `touchInverses()`; boneMatrices
+  directly when the bind matrix is the identity (Pia StressFox50: matrix work 4.6 → 1.2 ms of the render). Culling: per-bone bind-pose spheres moved by skin_b. Code that needs CPU
   positions of a SkinnedMesh must call `prepareSkinning` itself (shadow-map casters, point / spot planar
   shadows and override materials do); directional planar shadows draw GPU casters with the skin shader and
   pre = view * S / S[15] (affine).
@@ -152,6 +155,10 @@ third_party/                    stb_image.h, font8x8_basic.h
   MeshToonMaterial gradient maps are read from the CPU image).
 - **Object3D rotation sync**: `syncRotation()` compares with the last synced Euler / Quaternion; the
   quaternion wins when both changed. Local matrix recompose is dirty-checked (pos / quat / scale cache).
+  `rotationAutoUpdate = false` skips the quaternion → Euler update (asin + 2 atan2: 2.2 of 5.2 ms of
+  updateMatrixWorld with 50 animated 24-bone skeletons) for objects driven by quaternions whose `rotation`
+  nobody reads (Pia's model nodes); written Eulers still apply. The flag sits in the padding after the private
+  last-synced Euler fields (sizeof(Object3D) unchanged, 568 on ARM).
 - **Ownership**: `std::shared_ptr` everywhere, `parent` raw. `remove()` keeps a local shared_ptr until
   the vector is consistent (the child may die at the end of remove()).
 - No RTTI / exceptions (-fno-rtti -fno-exceptions): type tests via `ObjectType` / `MaterialType`.
